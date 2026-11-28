@@ -1,8 +1,10 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'dart:typed_data';
 import 'dart:math';
 
+import 'package:audio_session/audio_session.dart';
 import 'package:flutter/material.dart';
 
 import 'package:dim_flutter/dim_flutter.dart';
@@ -95,6 +97,93 @@ class CallController extends ChangeNotifier with Logging implements lnc.Observer
 
   CallEngine? _engine;
 
+  /// my own mute switch: survives engine restarts, applied to the next
+  /// engine as soon as it starts
+  bool _muted = false;
+  bool get muted => _muted;
+
+  /// UI switch: mute my own mic - the engine drops to 1Hz keepalives so
+  /// the peer's watchdog stays fed (silence would mean 'offline').
+  void setMuted(bool muted) {
+    _muted = muted;
+    _engine?.setMuted(muted);
+    notifyListeners();
+  }
+
+  /// loudspeaker vs earpiece (device routing)
+  bool _speakerOn = false;
+  bool get speakerOn => _speakerOn;
+
+  /// UI switch: route the call audio to the loudspeaker (false = the
+  /// earpiece, the default for voice chat).
+  void setSpeakerOn(bool on) {
+    _speakerOn = on;
+    notifyListeners();
+    unawaited(_applyAudioRoute());
+  }
+
+  /// Speaker/earpiece routing: the call session is configured once per
+  /// call (voice-chat profile - the output goes to the earpiece unless
+  /// the speaker switch overrides it). iOS uses the AVAudioSession
+  /// output-port override; Android the communication-device selection
+  /// (the playback track carries USAGE_VOICE_COMMUNICATION - local
+  /// patch to the flutter_pcm_sound copy in the pub cache).
+  Future<void> _applyAudioRoute() async {
+    try {
+      if (Platform.isIOS) {
+        final av = AVAudioSession();
+        await av.setCategory(
+          AVAudioSessionCategory.playAndRecord,
+          AVAudioSessionCategoryOptions.none,
+          AVAudioSessionMode.voiceChat,
+        );
+        await av.overrideOutputAudioPort(_speakerOn
+            ? AVAudioSessionPortOverride.speaker
+            : AVAudioSessionPortOverride.none);
+      } else if (Platform.isAndroid) {
+        final manager = AndroidAudioManager();
+        await manager.setMode(AndroidAudioHardwareMode.inCommunication);
+        // API 31+: the legacy setSpeakerphoneOn is unreliable, select the
+        // communication device explicitly; older versions keep the legacy
+        // toggle (getAvailableCommunicationDevices throws below API 31)
+        try {
+          final devices = await manager.getAvailableCommunicationDevices();
+          AndroidAudioDeviceInfo? speaker;
+          for (final device in devices) {
+            if (device.type == AndroidAudioDeviceType.builtInSpeaker) {
+              speaker = device;
+              break;
+            }
+          }
+          if (speaker == null) {
+            await manager.setSpeakerphoneOn(_speakerOn);
+          } else if (_speakerOn) {
+            await manager.setCommunicationDevice(speaker);
+          } else {
+            await manager.clearCommunicationDevice();
+          }
+        } catch (error) {
+          await manager.setSpeakerphoneOn(_speakerOn);
+        }
+        // read back: the system may reject/override the speakerphone state
+        final on = await manager.isSpeakerphoneOn();
+        logInfo('[opus] speakerphone requested=$_speakerOn, system=$on');
+      }
+    } catch (error, st) {
+      logWarning('audio route failed: $error, $st');
+    }
+  }
+
+  /// Candidate paths being tried for the current call (the connecting
+  /// UI renders this while the data plane is coming up).
+  List<PipeStatus> pipelineStatus() {
+    ID? peer = _peer?.withoutTerminal();
+    if (peer == null) {
+      return const [];
+    }
+    return MagpieClient.instance.pipelineStatus(peer);
+  }
+
   //
   //  Popup control
   //
@@ -115,13 +204,6 @@ class CallController extends ChangeNotifier with Logging implements lnc.Observer
     // result is the media proposed by the dial (signaling.md section 1)
     Map media = await _probeMedia();
     _proposedMedia = media;
-    // my own port info: no ready bridge means no fallback path,
-    // the direct connections may still work, so keep going anyway
-    List<BridgeEntry> myBridges = MagpieClient.instance.myBridges;
-    List<SocketEntry> mySockets = MagpieClient.instance.mySockets;
-    if (myBridges.isEmpty) {
-      logWarning('no ready bridge before dialing: $peer');
-    }
     // new meeting ID: a temporary Polylogue ID derived from my
     // meta.seed = 'call-xxxx' (vomp/protocol.md section 3.0)
     ID? meeting = await _newMeetingID(me);
@@ -135,6 +217,15 @@ class CallController extends ChangeNotifier with Logging implements lnc.Observer
     _changeState(CallState.inviting);
     _startTimeoutTimer(DateTime.now());
     unawaited(_popup());
+    // my own port info: the bridge sessions may still be re-handshaking
+    // after the app returns from background - wait briefly, an empty port
+    // info makes the media setup fail ('Connection failed')
+    await _waitForBridges();
+    List<BridgeEntry> myBridges = MagpieClient.instance.myBridges;
+    List<SocketEntry> mySockets = MagpieClient.instance.mySockets;
+    if (myBridges.isEmpty) {
+      logWarning('no ready bridge before dialing: $peer');
+    }
     // send act='dial' with members, port info and proposed media
     unawaited(shared.emitter.sendContent(VompContent.dial(meeting,
       members: [me.identifier, peer],
@@ -184,6 +275,7 @@ class CallController extends ChangeNotifier with Logging implements lnc.Observer
     // dial proposal intersected with the local capability (either side
     // without Opus => 'pcm16', signaling.md section 2)
     Map local = await _probeMedia();
+    await _waitForBridges();
     Map media = _negotiateMedia(_proposedMedia ?? local, local);
     _confirmedMedia = media;
     List<BridgeEntry> myBridges = MagpieClient.instance.myBridges;
@@ -274,6 +366,8 @@ class CallController extends ChangeNotifier with Logging implements lnc.Observer
     }
     _connectingTimer?.cancel();
     _connectingTimer = null;
+    _boost?.cancel();
+    _boost = null;
     // the talk start point was set on accept; a reconnect after a
     // connection loss must not reset it
     _changeState(CallState.connected);
@@ -286,6 +380,22 @@ class CallController extends ChangeNotifier with Logging implements lnc.Observer
       return;
     }
     _changeState(CallState.reconnecting);
+  }
+
+  /// Watchdog: nothing from the peer for the dead deadline (no media, no
+  /// keepalive): say goodbye through the signaling path - the server
+  /// relay usually still works when the media path is dead - and end the
+  /// call with a local record. The peer processes it on return, or its
+  /// own watchdog ends the call the same way.
+  Future<void> peerLost() async {
+    if (_state != CallState.connected && _state != CallState.reconnecting) {
+      return;
+    }
+    double seconds = _talkSince == null
+        ? 0 : DateTime.now().difference(_talkSince!).inMilliseconds / 1000;
+    unawaited(_sendSignaling(VompContent.bye(_meeting!, duration: seconds)));
+    await _saveRecord('Connection lost.');
+    _endCall();
   }
 
   //
@@ -538,6 +648,25 @@ class CallController extends ChangeNotifier with Logging implements lnc.Observer
     await shared.emitter.sendContent(content, receiver: peer);
   }
 
+  /// Bridge sessions die while the app is backgrounded (no traffic, the
+  /// NAT mappings and the server records expire); the resume hook starts
+  /// the re-handshake - give it a moment, or the dial/accept signaling
+  /// goes out with empty port info and the media setup fails
+  /// ('Connection failed'). Bounded: a direct path may still work even
+  /// with no ready bridge.
+  Future<void> _waitForBridges() async {
+    final client = MagpieClient.instance;
+    if (client.bridgeEndpointCount == 0 || client.myBridges.isNotEmpty) {
+      return; // nothing configured, or already ready
+    }
+    const step = Duration(milliseconds: 250);
+    final deadline = DateTime.now().add(const Duration(seconds: 2));
+    while (client.myBridges.isEmpty && DateTime.now().isBefore(deadline)) {
+      await Future.delayed(step);
+    }
+    logInfo('bridges ready after the wait: ${client.myBridges}');
+  }
+
   /// Local audio capability: try to create the native Opus coder pair,
   /// fall back to PCM16 pass-through when the lib is unavailable
   /// (vomp/codec.md: Opus init failure => PCM16 pass-through).
@@ -680,6 +809,8 @@ class CallController extends ChangeNotifier with Logging implements lnc.Observer
   void _endCall() {
     _timer?.cancel();
     _connectingTimer?.cancel();
+    _boost?.cancel();
+    _boost = null;
     _connectingTimer = null;
     // tear the audio pipeline down on every ending path
     unawaited(_stopEngine());
@@ -700,11 +831,21 @@ class CallController extends ChangeNotifier with Logging implements lnc.Observer
   Timer? _timer;
 
   /// Arm the connecting deadline once: 10 s from the first entry into
-  /// CONNECTING; a later 'start' command must not extend it.
+  /// CONNECTING; a later 'start' command must not extend it. Also drive
+  /// the data plane at 1s while connecting (see _boost).
   void _startConnectingTimer() {
     _connectingTimer ??= Timer(_connectingTimeout, _connectingTimeoutArrived);
+    _boost ??= Timer.periodic(_boostInterval, (_) => MagpieClient.instance.keepAlive());
   }
   Timer? _connectingTimer;
+  Timer? _boost;
+
+  /// The data plane's probe PINGs and handshake retransmits only run on
+  /// the library's 10s tick - within the 10s connecting deadline there
+  /// is usually a single probe attempt, and one lost packet meant
+  /// 'Connection failed'. A 1s tick during CONNECTING gives the
+  /// handshake 3s-cadence retries and a probe right after it completes.
+  static const _boostInterval = Duration(seconds: 1);
 
   /// Deadline reached while still CONNECTING: no packet ever arrived from
   /// the peer - synthesize a local record and quit (protocol.md section
@@ -713,6 +854,13 @@ class CallController extends ChangeNotifier with Logging implements lnc.Observer
     if (_state != CallState.connecting) {
       return;
     }
+    final lines = <String>[];
+    for (var s in pipelineStatus()) {
+      lines.add('${s.bridge ? 'Bridge' : 'Direct'} ${s.remote.host}'
+          '${s.ready ? ' ready' : ' down'}');
+    }
+    logWarning('connecting timeout: '
+        '${lines.isEmpty ? 'no candidate paths registered' : lines.join('; ')}');
     _saveRecord('Connection failed.');
     _endCall();
   }
@@ -775,6 +923,13 @@ class CallController extends ChangeNotifier with Logging implements lnc.Observer
       keys: _deriveDirectionKeys(key, meeting), media: _confirmedMedia);
     _engine = engine;
     engine.onDataPlaneReady = connected;
+    engine.onPeerSilent = () {
+      if (_state == CallState.connected) {
+        connectionLost();
+      }
+    };
+    engine.onPeerBack = connected;
+    engine.onPeerLost = peerLost;
     engine.onPortInfoUpdated = () {
       // push my fresh port info to the peer (signaling.md section 8)
       List<BridgeEntry> bridges = MagpieClient.instance.myBridges;
@@ -784,6 +939,10 @@ class CallController extends ChangeNotifier with Logging implements lnc.Observer
         sockets: _packSockets(sockets)));
     };
     await engine.start();
+    // re-apply the mute switch (the engine is rebuilt on reconnects)
+    engine.setMuted(_muted);
+    // route the call audio (voice-chat profile + the speaker switch)
+    await _applyAudioRoute();
   }
 
   /// Tear the audio pipeline down on hang-up: stop the engine and drop
@@ -821,6 +980,8 @@ class CallController extends ChangeNotifier with Logging implements lnc.Observer
     _talkSince = null;
     _proposedMedia = null;
     _confirmedMedia = null;
+    _muted = false;
+    _speakerOn = false;
     _changeState(CallState.idle);
   }
 

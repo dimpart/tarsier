@@ -27,8 +27,6 @@ class _CallPageState extends State<CallPage> {
   CallState? _previous;
   DateTime? _connectedTime;
   Timer? _timer;
-  bool _muted = false;
-  bool _speakerOn = false;
 
   // up/down bandwidth: previous cumulative counters + formatted speeds
   int? _lastUp;
@@ -67,20 +65,24 @@ class _CallPageState extends State<CallPage> {
         // connection established (first time), start timing
         _connectedTime = DateTime.now();
       }
-      if (_previous == CallState.connecting || _previous == CallState.reconnecting) {
-        _timer?.cancel();
-        _timer = Timer.periodic(const Duration(seconds: 1), (_) {
-          if (mounted) {
-            setState(() {
-              // refresh the talking duration + the up/down bandwidth
-              _pollSpeed();
-            });
-          }
-        });
-      }
-    } else if (_previous == CallState.connected) {
-      // talking broken, stop timing (resumable after reconnected)
+    }
+    // the 1s poller drives the talking duration, the speeds and the
+    // candidate-path list (connecting/reconnecting included)
+    bool polling = current == CallState.connected
+        || current == CallState.connecting
+        || current == CallState.reconnecting;
+    if (polling && _timer == null) {
+      _timer = Timer.periodic(const Duration(seconds: 1), (_) {
+        if (mounted) {
+          setState(() {
+            // refresh the talking duration + the up/down bandwidth
+            _pollSpeed();
+          });
+        }
+      });
+    } else if (!polling && _timer != null) {
       _timer?.cancel();
+      _timer = null;
     }
     _previous = current;
   }
@@ -148,7 +150,18 @@ class _CallPageState extends State<CallPage> {
   /// Fixed-height slot at the top of the window: keeps the layout
   /// stable while the label is not ready yet.
   Widget _connectionLabel() {
-    String text = _state == CallState.connected ? _connectionText : '';
+    String text;
+    switch (_state) {
+      case CallState.connected:
+        text = _connectionText;
+        break;
+      case CallState.connecting:
+      case CallState.reconnecting:
+        text = _candidatesText;
+        break;
+      default:
+        text = '';
+    }
     if (text.isEmpty) {
       return const SizedBox.shrink();
     }
@@ -163,6 +176,23 @@ class _CallPageState extends State<CallPage> {
         ),
       ),
     );
+  }
+
+  /// Candidate paths being tried while the data plane is coming up: one
+  /// line per registered endpoint with its live link state.
+  String get _candidatesText {
+    final lines = <String>[];
+    for (var s in _controller.pipelineStatus()) {
+      final type = s.bridge ? 'Bridge' : 'Direct';
+      final addr = s.remote.host.address;
+      if (s.ready) {
+        final rtt = s.rtt == null ? '' : ' · ${s.rtt!.round()}ms';
+        lines.add('✓ $type $addr$rtt');
+      } else {
+        lines.add('⋯ $type $addr');
+      }
+    }
+    return lines.join('\n');
   }
 
   /// Snapshot the cumulative wire counters and turn the deltas into
@@ -290,11 +320,11 @@ class _CallPageState extends State<CallPage> {
       case CallState.connected:
         buttons = Row(mainAxisAlignment: MainAxisAlignment.spaceEvenly, children: [
           _circleAction(
-            icon: _muted ? Icons.mic_off : Icons.mic,
-            background: _muted ? _kToggledColor : _kNormalActionColor,
-            iconColor: _muted ? _kCriticalColor : CupertinoColors.white,
+            icon: _controller.muted ? Icons.mic_off : Icons.mic,
+            background: _controller.muted ? _kToggledColor : _kNormalActionColor,
+            iconColor: _controller.muted ? _kCriticalColor : CupertinoColors.white,
             title: 'Mute'.tr,
-            onTap: () => setState(() => _muted = !_muted),
+            onTap: () => _controller.setMuted(!_controller.muted),
           ),
           _circleAction(
             icon: Icons.call_end,
@@ -303,11 +333,11 @@ class _CallPageState extends State<CallPage> {
             onTap: _controller.hangUp,
           ),
           _circleAction(
-            icon: _speakerOn ? Icons.volume_up : Icons.volume_off,
-            background: _speakerOn ? _kToggledColor : _kNormalActionColor,
-            iconColor: _speakerOn ? _kNormalColor : CupertinoColors.white,
+            icon: _controller.speakerOn ? Icons.volume_up : Icons.volume_off,
+            background: _controller.speakerOn ? _kToggledColor : _kNormalActionColor,
+            iconColor: _controller.speakerOn ? _kNormalColor : CupertinoColors.white,
             title: 'Speaker'.tr,
-            onTap: () => setState(() => _speakerOn = !_speakerOn),
+            onTap: () => _controller.setSpeakerOn(!_controller.speakerOn),
           ),
         ]);
         break;
