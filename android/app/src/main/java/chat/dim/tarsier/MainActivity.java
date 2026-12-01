@@ -71,9 +71,47 @@ public class MainActivity extends FlutterActivity {
             chat.dim.utils.Log.LEVEL = chat.dim.utils.Log.RELEASE;
             Log.w("INIT", "Application in RELEASE mode");
         }
+        guardPluginThreads();
         super.onCreate(savedInstanceState);
         // report device token
         PushCenter.register(MainActivity.this);
+    }
+
+    /// The record plugin's Bluetooth SCO race: a BT device disconnects
+    /// between the audio-device event and 'setCommunicationDevice', which
+    /// then throws an uncaught 'IllegalArgumentException: invalid portID'
+    /// on the plugin's handler thread - killing the process and dropping
+    /// the call. Swallow exactly that signature: the audio route simply
+    /// stays on the previous device (upstream fix pending in the plugin).
+    private static void guardPluginThreads() {
+        final Thread.UncaughtExceptionHandler previous = Thread.getDefaultUncaughtExceptionHandler();
+        Thread.setDefaultUncaughtExceptionHandler((thread, throwable) -> {
+            if (isPluginBluetoothRace(throwable)) {
+                Log.w("CALL", "bluetooth SCO race swallowed: " + throwable);
+                return;
+            }
+            if (previous != null) {
+                previous.uncaughtException(thread, throwable);
+            } else {
+                android.os.Process.killProcess(android.os.Process.myPid());
+            }
+        });
+    }
+
+    private static boolean isPluginBluetoothRace(Throwable throwable) {
+        if (!(throwable instanceof IllegalArgumentException)) {
+            return false;
+        }
+        String message = throwable.getMessage();
+        if (message == null || !message.startsWith("invalid portID")) {
+            return false;
+        }
+        for (StackTraceElement element : throwable.getStackTrace()) {
+            if (element.getClassName().startsWith("com.llfbandit.record")) {
+                return true;
+            }
+        }
+        return false;
     }
 
     @Override

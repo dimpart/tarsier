@@ -6,12 +6,14 @@ import 'dart:math';
 
 import 'package:audio_session/audio_session.dart';
 import 'package:flutter/material.dart';
+import 'package:stargate/fsm.dart';
 
 import 'package:dim_flutter/dim_flutter.dart';
 import 'package:dim_flutter/lnc.dart' as lnc;
 
 import 'call_engine.dart';
 import 'call_page.dart';
+import 'call_state_machine.dart';
 
 
 /// Calling states:
@@ -40,13 +42,18 @@ enum CallState { idle, inviting, waiting, connecting, connected, reconnecting, e
 ///   reject/cancel/bye/busy), transitions guarded by the current state
 ///   and the meeting ID as specified in vomp/protocol.md section 3.3
 ///   (the state machine).
-class CallController extends ChangeNotifier with Logging implements lnc.Observer {
+class CallController extends ChangeNotifier
+    with Logging
+    implements lnc.Observer, MachineDelegate<CallStateMachine, CallTransition, CallFsmState> {
   factory CallController() => _instance;
   static final CallController _instance = CallController._internal();
   CallController._internal() {
     var nc = lnc.NotificationCenter();
     nc.addObserver(this, NotificationNames.kMeetingDialClicked);
     nc.addObserver(this, NotificationNames.kVompCommandArrived);
+    // the machine runs for the whole app lifetime: 'idle' is its home
+    _machine.delegate = this;
+    unawaited(_machine.start());
   }
 
   @override
@@ -58,15 +65,23 @@ class CallController extends ChangeNotifier with Logging implements lnc.Observer
   }
 
   /// Ringing timeout: 45 seconds without accept/reject -> auto cancel
-  /// (vomp/protocol.md section 3.3).
+  /// (vomp/protocol.md section 3.3). Also filters the late dials.
   static const Duration _ringingTimeout = Duration(seconds: 45);
 
-  /// Connecting timeout: 10 seconds without any packet from the peer ->
-  /// 'line unreachable', end the call (vomp/protocol.md section 3.4).
-  static const Duration _connectingTimeout = Duration(seconds: 10);
+  /// the state authority: all transitions live in the machine, the
+  /// controller mirrors the current state for the UI (see the delegate
+  /// hooks at the bottom)
+  final CallStateMachine _machine = CallStateMachine();
+
+  /// read-only access for the demos / tests that drive the call facts
+  /// (e.g. simulating the peer's traffic to keep the silence clock fresh)
+  CallStateMachine get machine => _machine;
 
   CallState _state = CallState.idle;
   CallState get state => _state;
+
+  /// 1s magpie keepAlive pacer while connecting (driven by the delegate)
+  Timer? _boost;
 
   /// current meeting ID: non-null while the window is showing. It also
   /// gates the inbound signaling - commands of other meetings are ignored.
@@ -81,9 +96,9 @@ class CallController extends ChangeNotifier with Logging implements lnc.Observer
   Uint8List? _meetingKey;
   int _localId = 0;
 
-  /// next call suffix: starts at a random number between 10k and 1e9, and
-  /// increments by one for every new call
-  int _nextCallSuffix = Random().nextInt(999990000) + 10000;
+  /// sync latch against double taps on the call button: the dial flow
+  /// awaits several times before the meeting is armed
+  bool _dialing = false;
 
   DateTime? _talkSince;
 
@@ -190,37 +205,51 @@ class CallController extends ChangeNotifier with Logging implements lnc.Observer
 
   /// State 1: dial out to the peer, waiting for it to accept.
   Future<void> call(ID peer) async {
-    if (_meeting != null) {
+    if (_meeting != null || _dialing) {
       assert(false, 'call window is showing for: $_peer');
       return;
     }
+    _dialing = true; // sync latch: double taps must not double-dial
     GlobalVariable shared = GlobalVariable();
     User? me = await shared.facebook.currentUser;
     if (me == null) {
       logError('failed to get current user');
+      _dialing = false;
       return;
     }
     // local audio capability: probe the native Opus coder pair; the
     // result is the media proposed by the dial (signaling.md section 1)
     Map media = await _probeMedia();
     _proposedMedia = media;
-    // new meeting ID: a temporary Polylogue ID derived from my
-    // meta.seed = 'call-xxxx' (vomp/protocol.md section 3.0)
-    ID? meeting = await _newMeetingID(me);
+    // new meeting ID: a temporary Polylogue ID derived from my meta with
+    // seed = 'call-{peer.address}' (vomp/protocol.md section 3.0) -
+    // deterministic, so calls in the same direction reuse the meeting
+    ID? meeting = await _newMeetingID(me, peer);
     if (meeting == null) {
       logError('failed to generate meeting ID');
+      _dialing = false;
       return;
     }
     _meeting = meeting;
+    _dialing = false; // from here on the meeting itself guards re-entry
     _peer = peer;
     _localId = 1;
-    _changeState(CallState.inviting);
-    _startTimeoutTimer(DateTime.now());
+    // 45s ringing deadline is armed by the machine (see CallTimeouts)
+    _machine.requestDial();
     unawaited(_popup());
     // my own port info: the bridge sessions may still be re-handshaking
     // after the app returns from background - wait briefly, an empty port
     // info makes the media setup fail ('Connection failed')
     await _waitForBridges();
+    // the user may have canceled during the wait above: do not send a
+    // dial for an already-aborted call. NOTE: check the machine's
+    // latches, NOT the _state mirror - the FSM's ticks are serialized
+    // (a user-action tick waits for the in-flight metronome tick), so
+    // the mirror lags the synchronous event methods
+    if (_machine.hangupRequested || _machine.peerBye) {
+      _dialing = false;
+      return;
+    }
     List<BridgeEntry> myBridges = MagpieClient.instance.myBridges;
     List<SocketEntry> mySockets = MagpieClient.instance.mySockets;
     if (myBridges.isEmpty) {
@@ -246,8 +275,8 @@ class CallController extends ChangeNotifier with Logging implements lnc.Observer
     _peer = peer;
     _localId = 2;
     _proposedMedia = media;
-    _changeState(CallState.waiting);
-    _startTimeoutTimer(dialTime ?? DateTime.now());
+    // the 45s ringing deadline counts from the dial envelope time
+    _machine.invitationArrived(dialTime);
     unawaited(_popup());
   }
 
@@ -266,16 +295,17 @@ class CallController extends ChangeNotifier with Logging implements lnc.Observer
       logError('failed to get meeting ID');
       return;
     }
-    _timer?.cancel();
-    _changeState(CallState.connecting);
-    _startConnectingTimer();
-    // talk seconds count from the accept to the bye (protocol.md section 3.1)
-    _talkSince = DateTime.now();
+    _machine.requestAccept();
     // reply act='accept' with my port info and the confirmed media: the
     // dial proposal intersected with the local capability (either side
     // without Opus => 'pcm16', signaling.md section 2)
     Map local = await _probeMedia();
     await _waitForBridges();
+    // the local user may have canceled while the probes were running
+    // (the machine's latch is set synchronously by cancel())
+    if (_machine.hangupRequested) {
+      return;
+    }
     Map media = _negotiateMedia(_proposedMedia ?? local, local);
     _confirmedMedia = media;
     List<BridgeEntry> myBridges = MagpieClient.instance.myBridges;
@@ -298,11 +328,23 @@ class CallController extends ChangeNotifier with Logging implements lnc.Observer
       logError('failed to get meeting ID');
       return;
     }
-    // send act='cancel' to abort the still-ringing call
-    VompContent content = VompContent.cancel(meeting);
+    if (_state == CallState.inviting) {
+      // still ringing: abort with act='cancel'
+      VompContent content = VompContent.cancel(meeting);
+      await _sendSignaling(content);
+      await _saveRecord('Call cancelled.');
+      _machine.requestHangup();
+      return;
+    }
+    // the call was accepted already (connecting/reconnecting): a hangup
+    // from here is a 'bye' - the peer only honors 'cancel' while still
+    // waiting, anything else would leave it talking to thin air
+    double seconds = _talkSince == null
+        ? 0 : DateTime.now().difference(_talkSince!).inMilliseconds / 1000;
+    VompContent content = VompContent.bye(meeting, duration: seconds);
     await _sendSignaling(content);
-    await _saveRecord('Call cancelled.');
-    _endCall();
+    await _saveRecord('Call ended (${formatMeetingDuration(seconds)}).');
+    _machine.requestHangup();
   }
 
   /// State 2 -> 6: rejected by the local user.
@@ -320,7 +362,7 @@ class CallController extends ChangeNotifier with Logging implements lnc.Observer
     VompContent content = VompContent.reject(meeting);
     await _sendSignaling(content);
     await _saveRecord('Call rejected.');
-    _endCall();
+    _machine.requestHangup();
   }
 
   /// State 4 -> 6: hung up by the local user.
@@ -340,63 +382,17 @@ class CallController extends ChangeNotifier with Logging implements lnc.Observer
     VompContent content = VompContent.bye(meeting, duration: seconds);
     await _sendSignaling(content);
     await _saveRecord('Call ended (${formatMeetingDuration(seconds)}).');
-    _endCall();
+    _machine.requestHangup();
   }
 
   //
   //  Engine callbacks
   //
-
-  /// State 1 -> 3: invitation accepted by the peer.
-  void answered() {
-    if (_state != CallState.inviting) {
-      assert(false, 'answered while state = $_state');
-      return;
-    }
-    _timer?.cancel();
-    _changeState(CallState.connecting);
-    _startConnectingTimer();
-  }
-
-  /// State 3/5 -> 4: connection established.
-  void connected() {
-    if (_state != CallState.connecting && _state != CallState.reconnecting) {
-      assert(false, 'connected while state = $_state');
-      return;
-    }
-    _connectingTimer?.cancel();
-    _connectingTimer = null;
-    _boost?.cancel();
-    _boost = null;
-    // the talk start point was set on accept; a reconnect after a
-    // connection loss must not reset it
-    _changeState(CallState.connected);
-  }
-
-  /// State 4 -> 5: connection lost.
-  void connectionLost() {
-    if (_state != CallState.connected) {
-      assert(false, 'connection lost while state = $_state');
-      return;
-    }
-    _changeState(CallState.reconnecting);
-  }
-
-  /// Watchdog: nothing from the peer for the dead deadline (no media, no
-  /// keepalive): say goodbye through the signaling path - the server
-  /// relay usually still works when the media path is dead - and end the
-  /// call with a local record. The peer processes it on return, or its
-  /// own watchdog ends the call the same way.
-  Future<void> peerLost() async {
-    if (_state != CallState.connected && _state != CallState.reconnecting) {
-      return;
-    }
-    double seconds = _talkSince == null
-        ? 0 : DateTime.now().difference(_talkSince!).inMilliseconds / 1000;
-    unawaited(_sendSignaling(VompContent.bye(_meeting!, duration: seconds)));
-    await _saveRecord('Connection lost.');
-    _endCall();
-  }
+  //  (the state machine watches the peer liveness by polling
+  //  _machine.lastReceived - the engine only feeds it via onTraffic;
+  //  the machine-driven endings carry their endReason into the
+  //  delegate hooks below)
+  //
 
   //
   //  Notification events
@@ -482,7 +478,14 @@ class CallController extends ChangeNotifier with Logging implements lnc.Observer
         break;
 
       case VompContent.ACT_UPDATE:
-        // engine-level: refresh port info (updatePipelines), no UI transition
+        // engine-level: refresh port info (updatePipelines), no UI
+        // transition; skip when I'm no active participant (e.g. my other
+        // terminal is still ringing): without an engine there is no
+        // media path of mine to refresh, and registering the peer would
+        // only burn a permit slot on my own bridge record
+        if (_engine == null) {
+          break;
+        }
         MagpieClient.instance.updatePipelines(sender.withoutTerminal(),
             _parseBridges(vomp.magpieBridges), _parseSockets(vomp.magpieSockets));
         break;
@@ -496,11 +499,19 @@ class CallController extends ChangeNotifier with Logging implements lnc.Observer
   /// 'dial': ring when idle, auto-reply 'busy' while calling/talking.
   Future<void> _dialArrived(ID sender, VompContent vomp) async {
     if (_meeting != null) {
-      // auto-reply 'busy' while waiting (ringing) or talking
       ID? meeting = vomp.meeting;
+      if (meeting != null && meeting.isSameAs(_meeting)) {
+        // duplicated/retransmitted dial of the current meeting (the
+        // deterministic meeting ID makes these identical): replying
+        // 'busy' would kill the call being set up
+        return;
+      }
       if (meeting != null) {
-        VompContent content = VompContent.busy(meeting);
-        await _sendSignaling(content);
+        // auto-reply 'busy' while waiting (ringing) or talking: the
+        // reply goes to the DIALER, not to the peer of the current call
+        GlobalVariable shared = GlobalVariable();
+        await shared.emitter.sendContent(VompContent.busy(meeting),
+            receiver: sender);
         await _saveRecord('Busy.', to: sender.withoutTerminal());
       }
       return;
@@ -532,34 +543,40 @@ class CallController extends ChangeNotifier with Logging implements lnc.Observer
       assert(false, 'unexpected accept: state = $_state, sender = $sender');
       return;
     }
-    _timer?.cancel();
-    _talkSince = DateTime.now();
+
     // register the peer's port info carried in the accept content
     List<BridgeEntry> bridges = _parseBridges(vomp.magpieBridges);
     List<SocketEntry> sockets = _parseSockets(vomp.magpieSockets);
     MagpieClient.instance.updatePipelines(sender.withoutTerminal(), bridges, sockets);
     // generate the meeting key (32 bytes), then reply act='start'
-    final random = Random();
+    final random = Random.secure();
     _meetingKey = Uint8List.fromList(
       List.generate(32, (_) => random.nextInt(256)));
     GlobalVariable shared = GlobalVariable();
     User? current = await shared.facebook.currentUser;
     if (current == null) {
+      // cannot proceed: end locally and unblock the caller, or both
+      // sides hang (the caller in 'inviting', myself in 'connecting')
       logError('failed to get current user');
+      await _sendSignaling(VompContent.cancel(meeting));
+      _machine.requestHangup();
       return;
     }
-    // the start media is the accept-confirmed one (signaling.md section 3);
-    // fall back to my own probe when the peer sent no media (old version)
+    // the start media is the accept-confirmed one (signaling.md section 3):
+    // the callee's confirmation is the single source of truth for both sides
     Map media = vomp.media ?? _proposedMedia ?? await _probeMedia();
     _confirmedMedia = media;
-    // bare member IDs: no reliable local terminal name is available from
-    // the framework yet, so the device terminal cannot be addressed
+    // numbered participants: which device holds which senderId - dressed
+    // IDs (the station stamps the sending device's terminal in the
+    // message's 'from' field; my own terminal comes from the SysEnv)
+    String terminal = SysEnv().terminal;
     Map participants = {
-      '1': current.identifier.toString(),
+      '1': terminal.isEmpty
+          ? current.identifier.toString()
+          : current.identifier.withTerminal(terminal).toString(),
       '2': sender.toString(),
     };
-    _changeState(CallState.connecting);
-    _startConnectingTimer();
+    _machine.requestAccept();
     await _sendSignaling(VompContent.start(meeting,
       participants: participants,
       meetingKey: TransportableData.create(_meetingKey!),
@@ -579,8 +596,20 @@ class CallController extends ChangeNotifier with Logging implements lnc.Observer
       // accepted already, the state is CONNECTING here, but the meeting
       // key comes only with this command, so the pipeline still goes up
       if (_state == CallState.waiting) {
-        _changeState(CallState.connecting);
-        _startConnectingTimer();
+        if (!_machine.accepted) {
+          // 'start' arrived while this device never accepted: the
+          // signaling is addressed to the bare ID and fanned out to
+          // every online terminal of mine, so this 'start' means the
+          // call was answered on another device - stand down silently
+          // (no phantom call, no chat record)
+          _machine.peerByeArrived();
+          return;
+        }
+        _machine.startArrived();
+      } else if (_meetingKey != null) {
+        // duplicated 'start' (server retransmit): the engine is already
+        // up with the key, restarting it would blip the audio
+        return;
       }
       // the meeting key comes with the 'start' command (protocol.md section 5)
       TransportableData? key = vomp.meetingKey;
@@ -607,7 +636,7 @@ class CallController extends ChangeNotifier with Logging implements lnc.Observer
       assert(false, 'unexpected reject: state = $_state, sender = $sender');
       return;
     }
-    _endCall();
+    _machine.peerByeArrived();
   }
 
   /// 'cancel': I am the callee, the caller gives up while ringing.
@@ -616,16 +645,23 @@ class CallController extends ChangeNotifier with Logging implements lnc.Observer
       assert(false, 'unexpected cancel: state = $_state, sender = $sender');
       return;
     }
-    _endCall();
+    _machine.peerByeArrived();
   }
 
   /// 'bye': the peer hung up.
   void _byeArrived(ID sender, VompContent vomp) {
-    if (_state != CallState.connected || !sender.isSameAs(_peer)) {
+    // the bye also arrives while I am 'connecting' (the peer canceled
+    // while my engine was still coming up) or 'reconnecting' (the peer
+    // hung up while my downlink was silent): waiting for the watchdogs
+    // (10s/30s) there would be pointless
+    if ((_state != CallState.connected
+        && _state != CallState.connecting
+        && _state != CallState.reconnecting)
+        || !sender.isSameAs(_peer)) {
       assert(false, 'unexpected bye: state = $_state, sender = $sender');
       return;
     }
-    _endCall();
+    _machine.peerByeArrived();
   }
 
   /// 'busy': I am the caller, the peer is ringing or talking elsewhere.
@@ -634,7 +670,7 @@ class CallController extends ChangeNotifier with Logging implements lnc.Observer
       assert(false, 'unexpected busy: state = $_state, sender = $sender');
       return;
     }
-    _endCall();
+    _machine.peerByeArrived();
   }
 
   /// Send the signaling to the current peer.
@@ -652,8 +688,9 @@ class CallController extends ChangeNotifier with Logging implements lnc.Observer
   /// NAT mappings and the server records expire); the resume hook starts
   /// the re-handshake - give it a moment, or the dial/accept signaling
   /// goes out with empty port info and the media setup fails
-  /// ('Connection failed'). Bounded: a direct path may still work even
-  /// with no ready bridge.
+  /// ('Connection failed'). Bounded: after the engine starts, the port
+  /// info is pushed to the peer via the 'update' signaling as soon as
+  /// the bridges are ready again (onPortInfoUpdated sync point).
   Future<void> _waitForBridges() async {
     final client = MagpieClient.instance;
     if (client.bridgeEndpointCount == 0 || client.myBridges.isNotEmpty) {
@@ -717,18 +754,30 @@ class CallController extends ChangeNotifier with Logging implements lnc.Observer
   /// New meeting ID: a temporary Polylogue ID derived from my
   /// meta.seed = 'call-xxxx' with a numbered suffix
   /// (vomp/protocol.md section 3.0).
-  Future<ID?> _newMeetingID(User me) async {
+  Future<ID?> _newMeetingID(User me, ID peer) async {
     GlobalVariable shared = GlobalVariable();
     SignKey? sKey = await shared.database.getPrivateKeyForVisaSignature(me.identifier);
     if (sKey == null) {
       logError('failed to get private key of: ${me.identifier}');
       return null;
     }
-    final suffix = _nextCallSuffix++;
-    final seed = 'call-$suffix';
+    // seed carries the peer's address: my founder identity is verifiable
+    // via the meta (the ID address derives from my key), the peer's
+    // member identity via the seed itself - and the derivation is
+    // deterministic, so calls in the same direction always map to the
+    // same meeting (a reverse B->A call derives its own meeting with B
+    // as the founder: 'call-${me.address}' seeded with B's key)
+    final seed = 'call-${peer.address}';
     Meta meta = Meta.generate(MetaType.MKM, sKey, seed: seed);
-    return meta.generateID(NetworkID.POLYLOGUE);
+    return meta.generateID(callMeetingNetwork);
   }
+
+  /// Application customized group type (EntityType: APP_GROUP,
+  /// 0100 0001): the call meeting is a 1-to-1 container with the
+  /// founder/members semantics, but in its own address namespace -
+  /// distinct from regular users (EntityType.USER) and groups
+  /// (EntityType.GROUP).
+  static const int callMeetingNetwork = 0x41;
 
   /// Pack my bridges for the outbound signaling: deduped by bid+endpoint
   /// (signaling.md section 0: both sides must dedup).
@@ -798,47 +847,10 @@ class CallController extends ChangeNotifier with Logging implements lnc.Observer
     return result;
   }
 
-  /// Flip to a new state with a trace.
-  void _changeState(CallState next) {
-    logDebug('call state: $_state -> $next');
-    _state = next;
-    notifyListeners();
-  }
-
-  /// State 6: stay 1 second, then close the window automatically.
-  void _endCall() {
-    _timer?.cancel();
-    _connectingTimer?.cancel();
-    _boost?.cancel();
-    _boost = null;
-    _connectingTimer = null;
-    // tear the audio pipeline down on every ending path
-    unawaited(_stopEngine());
-    _changeState(CallState.ended);
-    Timer(const Duration(seconds: 1), _dismiss);
-  }
-
-  /// Auto cancel after ringing too long without accept/reject/busy:
-  /// the deadline is the dial time plus the ringing timeout.
-  void _startTimeoutTimer(DateTime dialTime) {
-    _timer?.cancel();
-    Duration remaining = dialTime.add(_ringingTimeout).difference(DateTime.now());
-    if (remaining < Duration.zero) {
-      remaining = Duration.zero;
-    }
-    _timer = Timer(remaining, _timeoutArrived);
-  }
-  Timer? _timer;
-
-  /// Arm the connecting deadline once: 10 s from the first entry into
-  /// CONNECTING; a later 'start' command must not extend it. Also drive
-  /// the data plane at 1s while connecting (see _boost).
-  void _startConnectingTimer() {
-    _connectingTimer ??= Timer(_connectingTimeout, _connectingTimeoutArrived);
-    _boost ??= Timer.periodic(_boostInterval, (_) => MagpieClient.instance.keepAlive());
-  }
-  Timer? _connectingTimer;
-  Timer? _boost;
+  //
+  //  Machine delegate: the machine is the state authority, the
+  //  controller mirrors it to the UI and mounts the side effects
+  //
 
   /// The data plane's probe PINGs and handshake retransmits only run on
   /// the library's 10s tick - within the 10s connecting deadline there
@@ -847,41 +859,76 @@ class CallController extends ChangeNotifier with Logging implements lnc.Observer
   /// handshake 3s-cadence retries and a probe right after it completes.
   static const _boostInterval = Duration(seconds: 1);
 
-  /// Deadline reached while still CONNECTING: no packet ever arrived from
-  /// the peer - synthesize a local record and quit (protocol.md section
-  /// 3.4; both sides record the same text, section 3.5).
-  void _connectingTimeoutArrived() {
-    if (_state != CallState.connecting) {
+  @override
+  Future<void> enterState(CallFsmState? next, CallStateMachine ctx, DateTime now) async {
+    if (next == null) {
       return;
     }
-    final lines = <String>[];
-    for (var s in pipelineStatus()) {
-      lines.add('${s.bridge ? 'Bridge' : 'Direct'} ${s.remote.host}'
-          '${s.ready ? ' ready' : ' down'}');
+    int index = next.index;
+    if (index == CallStateOrder.connecting.index) {
+      // drive the data plane at 1s while connecting (see _boostInterval)
+      _boost ??= Timer.periodic(_boostInterval, (_) => MagpieClient.instance.keepAlive());
+    } else if (index == CallStateOrder.connected.index) {
+      // talk seconds count from the first moment the media path is up:
+      // the on-screen timer and the 'bye' duration measure the same
+      // span now; a later recovery (reconnecting -> connected) keeps
+      // the original start, so both sides' records stay symmetric
+      _talkSince ??= DateTime.now();
+    } else if (index == CallStateOrder.ended.index) {
+      // tear the audio pipeline down on every ending path
+      unawaited(_stopEngine());
+      // the machine-generated endings (timeouts / lost) carry their
+      // record text; user/peer initiated ones saved it already
+      String? reason = ctx.endReason;
+      if (reason == 'Connection lost.') {
+        // say goodbye through the signaling path - the server relay
+        // usually still works when the media path is dead
+        double seconds = _talkSince == null
+            ? 0 : DateTime.now().difference(_talkSince!).inMilliseconds / 1000;
+        unawaited(_sendSignaling(VompContent.bye(_meeting!, duration: seconds)));
+      }
+      if (reason != null) {
+        if (reason == 'Connection failed.') {
+          // diagnostic: the candidate paths at the deadline
+          final lines = <String>[];
+          for (var s in pipelineStatus()) {
+            lines.add('${s.bridge ? 'Bridge' : 'Direct'} ${s.remote.host}'
+                '${s.ready ? ' ready' : ' down'}');
+          }
+          logWarning('connecting timeout: '
+              '${lines.isEmpty ? 'no candidate paths registered' : lines.join('; ')}');
+        }
+        await _saveRecord(reason);
+      }
     }
-    logWarning('connecting timeout: '
-        '${lines.isEmpty ? 'no candidate paths registered' : lines.join('; ')}');
-    _saveRecord('Connection failed.');
-    _endCall();
   }
 
-  /// Timeout arrived: both the caller and the callee quit the ringing
-  /// call and leave a local timeout record - 'No answer.' for the caller,
-  /// 'Missed call.' for the callee.
-  void _timeoutArrived() {
-    switch (_state) {
-      case CallState.inviting:
-        _saveRecord('No answer.');
-        _endCall();
-        break;
-      case CallState.waiting:
-        _saveRecord('Missed call.');
-        _endCall();
-        break;
-      default:
-        break;
+  @override
+  Future<void> exitState(CallFsmState? previous, CallStateMachine ctx, DateTime now) async {
+    if (previous != null) {
+      // the boost only drives the probes while connecting
+      if (previous.index == CallStateOrder.connecting.index) {
+        _boost?.cancel();
+        _boost = null;
+      }
+      // the 'ended' state lingered 1s: close the window and reset
+      if (previous.index == CallStateOrder.ended.index) {
+        await _dismiss();
+      }
     }
+    CallState? current = ctx.currentState == null
+        ? null : CallState.values[ctx.currentState!.index];
+    if (current != null) {
+      _state = current;
+    }
+    notifyListeners();
   }
+
+  @override
+  Future<void> pauseState(CallFsmState? current, CallStateMachine ctx, DateTime now) async {}
+
+  @override
+  Future<void> resumeState(CallFsmState? current, CallStateMachine ctx, DateTime now) async {}
 
   /// Synthesize a local record into the chat history (sent side, no
   /// attribution): the outbound signaling echoes and the timeout records.
@@ -922,14 +969,9 @@ class CallController extends ChangeNotifier with Logging implements lnc.Observer
     engine = CallEngine(peer: peer, localId: _localId, meetingKey: key,
       keys: _deriveDirectionKeys(key, meeting), media: _confirmedMedia);
     _engine = engine;
-    engine.onDataPlaneReady = connected;
-    engine.onPeerSilent = () {
-      if (_state == CallState.connected) {
-        connectionLost();
-      }
-    };
-    engine.onPeerBack = connected;
-    engine.onPeerLost = peerLost;
+    // the state machine polls these two facts (liveness + data plane)
+    engine.onDataPlaneReady = () => _machine.dataPlaneReady = true;
+    engine.onTraffic = () => _machine.lastReceived = DateTime.now();
     engine.onPortInfoUpdated = () {
       // push my fresh port info to the peer (signaling.md section 8)
       List<BridgeEntry> bridges = MagpieClient.instance.myBridges;
@@ -938,7 +980,17 @@ class CallController extends ChangeNotifier with Logging implements lnc.Observer
         bridges: _packBridges(bridges),
         sockets: _packSockets(sockets)));
     };
+    // sync point: a port-info change while no engine was mounted (e.g.
+    // my bridge re-handshake completed while ringing) updated _lastSelf
+    // already, so _checkSelf stays silent from here on - without this
+    // push the peer keeps probing the stale candidates of the dial
+    engine.onPortInfoUpdated!();
     await engine.start();
+    // re-arm the silence clock from the engine start: the pre-armed
+    // lastReceived (from the dial) would otherwise be older than the
+    // 3s silence threshold already, flashing 'Reconnecting' on every
+    // connect (fsm.md section 3/6)
+    _machine.lastReceived = DateTime.now();
     // re-apply the mute switch (the engine is rebuilt on reconnects)
     engine.setMuted(_muted);
     // route the call audio (voice-chat profile + the speaker switch)
@@ -951,6 +1003,7 @@ class CallController extends ChangeNotifier with Logging implements lnc.Observer
     CallEngine? engine = _engine;
     _engine = null;
     ID? peer = _peer;
+    _machine.dataPlaneReady = false;
     await engine?.stop();
     if (peer != null) {
       MagpieClient.instance.removePipelines(peer.withoutTerminal());
@@ -968,10 +1021,8 @@ class CallController extends ChangeNotifier with Logging implements lnc.Observer
     );
   }
 
+  /// Close the window and reset (the machine is back to 'idle').
   Future<void> _dismiss() async {
-    if (_state != CallState.ended) {
-      return;
-    }
     Get.back();
     _peer = null;
     _meeting = null;
@@ -982,7 +1033,6 @@ class CallController extends ChangeNotifier with Logging implements lnc.Observer
     _confirmedMedia = null;
     _muted = false;
     _speakerOn = false;
-    _changeState(CallState.idle);
   }
 
 }

@@ -41,28 +41,15 @@ class CallEngine with Logging implements MagpieClientDelegate {
   bool _running = false;
   bool _muted = false;
 
-  // peer-liveness watchdog: the media frames are the heartbeat while
-  // talking; muted (or RX-only) drops to 1Hz keepalives. Silence for
-  // _peerSilentAfter degrades the call to 'reconnecting', for
-  // _peerLostAfter it ends the call - an abnormal peer exit (crash,
-  // network drop, process killed) is detected within seconds.
+  // peer liveness is watched by the controller's state machine: this
+  // engine only feeds it - every inbound packet refreshes the silence
+  // clock (media frames while talking, 1Hz keepalives while muted).
   static const _keepaliveInterval = Duration(seconds: 1);
-  static const _peerSilentAfter = Duration(seconds: 3);
-  static const _peerLostAfter = Duration(seconds: 30);
-  DateTime _lastReceived = DateTime.now();
   Timer? _keepalive;
-  Timer? _watchdog;
-  bool _silentReported = false;
-  bool _lostReported = false;
 
-  /// the peer went silent (no media, no keepalive)
-  void Function()? onPeerSilent;
-
-  /// traffic resumed after a silent period
-  void Function()? onPeerBack;
-
-  /// the peer has been silent too long - the call is dead
-  void Function()? onPeerLost;
+  /// traffic from the peer (media / keepalive / signaling): the bridge
+  /// refreshes the state machine's silence clock here
+  void Function()? onTraffic;
 
   /// UI switch: muted drops the outbound media frames to 1Hz keepalives
   /// (the peer's watchdog must stay fed while I am muted).
@@ -78,6 +65,8 @@ class CallEngine with Logging implements MagpieClientDelegate {
   int _downFrames = 0;
   DateTime? _lastUpLog;
   DateTime? _lastDownLog;
+  DateTime? _lastMicFrameAt;
+  int _silentTicks = 0;
 
   // [opus] drop accounting: inbound frames failing validation, decrypt or
   // decode are invisible otherwise (the wire counters still move)
@@ -146,12 +135,9 @@ class CallEngine with Logging implements MagpieClientDelegate {
     if (!permitted) {
       logWarning('no microphone permission, RX only');
     }
-    // peer-liveness watchdog: the mic frames (or the keepalives while
-    // muted / RX-only) are the heartbeat
-    _lastReceived = DateTime.now();
-    _silentReported = false;
-    _lostReported = false;
-    _watchdog = Timer.periodic(_keepaliveInterval, (_) => _checkPeer());
+    // peer-liveness: the mic frames (or the keepalives while muted /
+    // RX-only / with a silently dead mic) are the heartbeat, the
+    // controller's machine polls it
     _updateKeepalive();
     // the manager's 'pipelines ready' notification is edge-triggered: it
     // may have fired while the signaling was still in flight (the callee
@@ -168,8 +154,6 @@ class CallEngine with Logging implements MagpieClientDelegate {
     }
     _keepalive?.cancel();
     _keepalive = null;
-    _watchdog?.cancel();
-    _watchdog = null;
     await _mic?.stop();
     _mic = null;
     await _speaker?.stop();
@@ -183,6 +167,7 @@ class CallEngine with Logging implements MagpieClientDelegate {
     if (_muted) {
       return; // muted: the keepalive timer feeds the peer instead
     }
+    _lastMicFrameAt = DateTime.now();
     final codec = _codec;
     if (codec == null) {
       return;
@@ -227,58 +212,57 @@ class CallEngine with Logging implements MagpieClientDelegate {
     logInfo('[opus] down #$_downFrames: payload=${payload.length}B, codec=$codecByte');
   }
 
-  /// 1s watchdog tick: compare the silence against the two deadlines.
-  void _checkPeer() {
-    final silence = DateTime.now().difference(_lastReceived);
-    if (silence >= _peerLostAfter) {
-      if (!_lostReported) {
-        _lostReported = true;
-        logWarning('[opus] peer lost: silent for ${silence.inSeconds}s');
-        onPeerLost?.call();
-      }
-      return;
-    }
-    if (silence >= _peerSilentAfter) {
-      if (!_silentReported) {
-        _silentReported = true;
-        logWarning('[opus] peer silent for ${silence.inSeconds}s');
-        onPeerSilent?.call();
-      }
-    } else if (_silentReported) {
-      _silentReported = false;
-      logInfo('[opus] peer traffic resumed');
-      onPeerBack?.call();
-    }
-  }
-
-  /// the keepalive runs while muted or RX-only: both sides must send
-  /// something on a fixed pace, silence would mean 'offline'
+  /// the keepalive timer always runs at a fixed pace: it sends an
+  /// authenticated empty frame whenever the mic frames are not flowing
+  /// (muted, RX-only, or a capture stream the OS silently broke on an
+  /// audio-route switch) - both sides must send something on a fixed
+  /// pace, silence would mean 'offline'
   void _updateKeepalive() {
-    final needed = _muted || !(_mic?.recording ?? false);
-    if (needed && _keepalive == null) {
-      _keepalive = Timer.periodic(_keepaliveInterval, (_) => _sendKeepalive());
-    } else if (!needed && _keepalive != null) {
-      _keepalive!.cancel();
-      _keepalive = null;
-    }
+    _keepalive ??= Timer.periodic(_keepaliveInterval, (_) => _sendKeepalive());
   }
 
-  /// mute / RX-only: an authenticated empty frame (32B payload on the
-  /// wire) - it refreshes the peer's watchdog and its replay watermark
+  /// mute / RX-only / a silently dead mic: an authenticated empty frame
+  /// (32B payload on the wire) - it refreshes the peer's watchdog and its
+  /// replay watermark. Skipped while the mic frames are flowing (they
+  /// are the heartbeat themselves).
   void _sendKeepalive() {
-    final codec = _codec;
-    if (codec == null) {
-      return;
+    final recording = _mic?.recording ?? false;
+    final last = _lastMicFrameAt;
+    final micAlive = recording &&
+        last != null &&
+        DateTime.now().difference(last).inMilliseconds < _keepaliveInterval.inMilliseconds * 2;
+
+    if (micAlive) {
+      _silentTicks = 0;
+      return; // the mic frames are flowing: they are the heartbeat
     }
-    final payload = codec.encodeFrame(VoiceFrame(
-      pcm: Uint8List(0),
-      sampleRate: PayloadFormat.defaultSampleRate,
-      channels: PayloadFormat.defaultChannels,
-      senderId: localId,
-      time: DateTime.now(),
-    ));
-    if (payload != null) {
-      MagpieClient.instance.sendFrame(payload, receiver: peer);
+
+    // feed the peer's watchdog: muted, RX-only, or a silently dead capture
+    final codec = _codec;
+    if (codec != null) {
+      final payload = codec.encodeFrame(VoiceFrame(
+        pcm: Uint8List(0),
+        sampleRate: PayloadFormat.defaultSampleRate,
+        channels: PayloadFormat.defaultChannels,
+        senderId: localId,
+        time: DateTime.now(),
+      ));
+      if (payload != null) {
+        MagpieClient.instance.sendFrame(payload, receiver: peer);
+      }
+    }
+
+    // recover a silently dead capture: a route switch (a BT headset
+    // taken off/put on) kills the running stream without any callback -
+    // restart it to re-bind the current route (rate limited: one
+    // restart per 3 ticks; muted calls live on the keepalives alone)
+    if (recording && !_muted) {
+      _silentTicks += 1;
+      if (_silentTicks >= 3) {
+        _silentTicks = 0;
+        logWarning('[opus] capture silent while recording: restarting the mic');
+        unawaited(_mic!.restart());
+      }
     }
   }
 
@@ -289,11 +273,9 @@ class CallEngine with Logging implements MagpieClientDelegate {
     if (!sender.isSameAs(peer)) {
       return; // signaling of another meeting
     }
-    _lastReceived = DateTime.now();
-    // NOTE: do NOT reset _silentReported/_lostReported here - the flags
-    // are owned by the watchdog transitions; wiping them on packet
-    // arrival would suppress onPeerBack and the UI would stay in the
-    // 'reconnecting' state while the traffic has already resumed
+    // feed the controller's state machine: media frames, keepalives and
+    // signaling all count as liveness
+    onTraffic?.call();
     if (packet.command != MagpieClient.commandVoMP) {
       return; // plain DATA: not a media frame
     }

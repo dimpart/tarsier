@@ -33,6 +33,11 @@ class _DemoHomeState extends State<_DemoHome> {
   String _title = 'Voice Call Demo';
   int _tapCount = 0;
 
+  /// simulate the peer's network: while false, the demo keeps the
+  /// silence clock fresh (the fake peer 'talks'); while true, the
+  /// machine degrades to 'reconnecting' on its own
+  bool _networkDown = false;
+
   @override
   void initState() {
     super.initState();
@@ -52,6 +57,7 @@ class _DemoHomeState extends State<_DemoHome> {
   }
 
   void _play(String action) {
+    _networkDown = false;
     setState(() => _title = '$action #${++_tapCount}: step1 calling');
     // State 1: dial out
     _controller.call(ID.parse('moky@anywhere')!);
@@ -61,16 +67,30 @@ class _DemoHomeState extends State<_DemoHome> {
     // State 1 -> 3: accepted by the peer
     Timer(const Duration(seconds: 4), () {
       setState(() => _title = '$action #$_tapCount: step3 answered');
-      _controller.answered();
+      _controller.machine.requestAccept();
     });
     // State 3 -> 4: connection established
-    Timer(const Duration(seconds: 6), () => _controller.connected());
-    // State 4 -> 5: connection lost
-    Timer(const Duration(seconds: 10), () => _controller.connectionLost());
+    Timer(const Duration(seconds: 6), () {
+      _controller.machine.dataPlaneReady = true;
+      _controller.machine.lastReceived = DateTime.now();
+    });
+    // State 4 -> 5: connection lost (stop the fake peer's heartbeat)
+    Timer(const Duration(seconds: 10), () => _networkDown = true);
     // State 5 -> 4: reconnected
-    Timer(const Duration(seconds: 13), () => _controller.connected());
+    Timer(const Duration(seconds: 13), () {
+      _networkDown = false;
+      _controller.machine.lastReceived = DateTime.now();
+    });
     // State 4 -> 6: hung up (auto close after 1 second)
     Timer(const Duration(seconds: 16), () => _controller.hangUp());
+    // keep the silence clock fresh while 'talking' - the fake peer's
+    // heartbeat, skipped while the network is down
+    _timer?.cancel();
+    _timer = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (!_networkDown && _controller.state == CallState.connected) {
+        _controller.machine.lastReceived = DateTime.now();
+      }
+    });
   }
 
   @override
@@ -90,7 +110,7 @@ class _DemoHomeState extends State<_DemoHome> {
           ),
           const SizedBox(height: 16),
           FilledButton(
-            onPressed: () => _controller.connectionLost(),
+            onPressed: () => _networkDown = true,
             child: const Text('Simulate network lost (in call: 4 -> 5 -> 4)'),
           ),
         ]),
@@ -102,7 +122,10 @@ class _DemoHomeState extends State<_DemoHome> {
   void _invited() {
     setState(() => _title = 'Incoming #${++_tapCount}');
     _controller.invited(ID.parse('moky@anywhere')!);
-    Timer(const Duration(seconds: 8), () => _controller.connected());
+    Timer(const Duration(seconds: 8), () {
+      _controller.machine.dataPlaneReady = true;
+      _controller.machine.lastReceived = DateTime.now();
+    });
   }
 
 }

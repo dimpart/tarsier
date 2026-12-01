@@ -70,9 +70,9 @@ class _MainPageState extends State<_MainPage> with WidgetsBindingObserver, Loggi
     shared.terminal.onAppLifecycleStateChanged(state);
     if (state == AppLifecycleState.resumed) {
       // the bridge sessions / NAT mappings likely died while backgrounded
-      // (the 10s tick is frozen with the timers): start the re-handshake
-      // right away instead of waiting for the next tick
-      MagpieClient.instance.keepAlive();
+      // (the 10s tick is frozen with the timers): re-handshake right away
+      // instead of waiting for the next tick
+      MagpieClient.instance.resume();
     }
   }
 

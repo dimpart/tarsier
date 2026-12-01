@@ -293,7 +293,7 @@ class _SendState extends State<ChatSendFlag> implements lnc.Observer {
   _MsgStatus get status {
     var current = _flags[widget.iMsg.content.sn] ?? _MsgStatus.kDefault;
     if (current == _MsgStatus.kDefault || current == _MsgStatus.kExpired) {
-      if (widget.iMsg.syncTerminal != null) {
+      if (widget.iMsg.fromTerminal != null) {
         // all status:
         //    default   - REWRITE
         //    sync
@@ -400,7 +400,7 @@ class _SendState extends State<ChatSendFlag> implements lnc.Observer {
         return 'No response'.tr;
       }
       case _MsgStatus.kSync: {
-        var terminal = widget.iMsg.syncTerminal;
+        var terminal = widget.iMsg.fromTerminal;
         return 'Synchronized from @terminal'.trParams({
           'terminal': terminal ?? 'other device',
         });
