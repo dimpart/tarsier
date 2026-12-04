@@ -66,9 +66,12 @@ class _CallPageState extends State<CallPage> {
         _connectedTime = DateTime.now();
       }
     }
-    // the 1s poller drives the talking duration, the speeds and the
-    // candidate-path list (connecting/reconnecting included)
+    // the 1s poller drives the talking duration, the speeds, the
+    // candidate-path list (connecting/reconnecting included) and my
+    // own bridge readiness while waiting (inviting/waiting included)
     bool polling = current == CallState.connected
+        || current == CallState.inviting
+        || current == CallState.waiting
         || current == CallState.connecting
         || current == CallState.reconnecting;
     if (polling && _timer == null) {
@@ -101,15 +104,15 @@ class _CallPageState extends State<CallPage> {
   String get _statusText {
     switch (_state) {
       case CallState.inviting:
-        return 'Calling...'.tr;
+        return '${'Calling'.tr}...';
       case CallState.waiting:
         return 'Incoming Voice Call'.tr;
       case CallState.connecting:
-        return 'Connecting...'.tr;
+        return '${'Connecting'.tr}...';
       case CallState.connected:
         return _duration;
       case CallState.reconnecting:
-        return 'Network Unstable, Reconnecting...'.tr;
+        return '${'Reconnecting'.tr}...';
       case CallState.ended:
         return 'Call Ended'.tr;
       default:
@@ -118,33 +121,38 @@ class _CallPageState extends State<CallPage> {
   }
 
   /// Path display while talking, one line per direction (the two ends
-  /// rank their pipes independently, so they may differ):
-  ///   '↓ Direct'  - the path the peer sends on (my incoming)
-  ///   '↑ Direct'  - my own send path
+  /// rank their pipes independently, so they may differ), with the
+  /// 'Encrypted' badge highlighted:
+  ///   '↓ Direct · Encrypted · 12.5 KB/s'  - the path the peer sends on
+  ///   '↑ Direct · Encrypted · 11.2 KB/s'  - my own send path
   /// Polled every second, so a mid-call path change shows up here.
-  String get _connectionText {
+  TextSpan? get _connectionSpan {
     ID? peer = _controller.peer;
     if (peer == null) {
-      return '';
+      return null;
     }
     bool? outbound = MagpieClient.instance.isDirect(peer.withoutTerminal());
     bool? inbound = MagpieClient.instance.inboundDirect;
     if (outbound == null && inbound == null) {
-      return '';
+      return null;
     }
-    String line(bool direct, String speed) => [
-      direct ? 'Direct' : 'Bridged',
-      'Encrypted',
-      speed,
-    ].where((part) => part.isNotEmpty).join(' · ');
-    final lines = <String>[];
+    TextSpan line(String arrow, bool direct, String speed) => TextSpan(children: [
+      TextSpan(text: '$arrow${direct ? 'Direct'.tr : 'Bridged'.tr}'),
+      const TextSpan(text: ' · '),
+      TextSpan(text: 'Encrypted'.tr, style: const TextStyle(color: _kEncryptedColor)),
+      if (speed.isNotEmpty) TextSpan(text: ' · $speed'),
+    ]);
+    final lines = <InlineSpan>[];
     if (inbound != null) {
-      lines.add('↓ ${line(inbound, _downSpeed)}');
+      lines.add(line('↓ ', inbound, _downSpeed));
     }
     if (outbound != null) {
-      lines.add('↑ ${line(outbound, _upSpeed)}');
+      if (lines.isNotEmpty) {
+        lines.add(const TextSpan(text: '\n'));
+      }
+      lines.add(line('↑ ', outbound, _upSpeed));
     }
-    return lines.join('\n');
+    return TextSpan(children: lines);
   }
 
   /// Fixed-height slot at the top of the window: keeps the layout
@@ -153,7 +161,16 @@ class _CallPageState extends State<CallPage> {
     String text;
     switch (_state) {
       case CallState.connected:
-        text = _connectionText;
+        final span = _connectionSpan;
+        if (span == null) {
+          return const SizedBox.shrink();
+        }
+        return _label(span);
+      case CallState.inviting:
+      case CallState.waiting:
+        // my own bridge registrations: shown only while some of them
+        // are still handshaking, to explain a stuck 'Calling...'/'Ring'
+        text = _bridgeStatusText;
         break;
       case CallState.connecting:
       case CallState.reconnecting:
@@ -165,10 +182,16 @@ class _CallPageState extends State<CallPage> {
     if (text.isEmpty) {
       return const SizedBox.shrink();
     }
+    return _label(TextSpan(text: text));
+  }
+
+  /// The label container: the [span] tree inherits the dim base style,
+  /// child spans may override it (the 'Encrypted' badge).
+  Widget _label(InlineSpan span) {
     return Container(
       width: double.infinity,
       padding: const EdgeInsets.fromLTRB(32, 16, 32, 8),
-      child: Text(text,
+      child: Text.rich(span,
         textAlign: TextAlign.left,
         style: TextStyle(
           fontSize: 12,
@@ -183,13 +206,35 @@ class _CallPageState extends State<CallPage> {
   String get _candidatesText {
     final lines = <String>[];
     for (var s in _controller.pipelineStatus()) {
-      final type = s.bridge ? 'Bridge' : 'Direct';
+      final type = s.bridge ? 'Bridged'.tr : 'Direct'.tr;
       final addr = s.remote.host.address;
       if (s.ready) {
         final rtt = s.rtt == null ? '' : ' · ${s.rtt!.round()}ms';
         lines.add('✓ $type $addr$rtt');
       } else {
         lines.add('⋯ $type $addr');
+      }
+    }
+    return lines.join('\n');
+  }
+
+  /// My own bridge servers (connected at app startup, call-independent)
+  /// while waiting for the peer: one line per configured endpoint with
+  /// its live link state. Hidden when every bridge is ready (or none is
+  /// configured) to keep the waiting screen clean; polled every second,
+  /// so a handshake coming back shows up here.
+  String get _bridgeStatusText {
+    final list = MagpieClient.instance.myBridgeStatus();
+    if (list.isEmpty || !list.any((s) => !s.ready)) {
+      return '';
+    }
+    final lines = <String>[];
+    for (var s in list) {
+      final addr = s.remote.host.address;
+      if (s.ready) {
+        lines.add('✓ ${'Bridged'.tr} $addr');
+      } else {
+        lines.add('⋯ ${'Bridged'.tr} $addr');
       }
     }
     return lines.join('\n');
@@ -400,6 +445,10 @@ const Color _kCriticalColor = Color(0xFFFF3B30);
 const Color _kNormalColor = Color(0xFF34C759);
 const Color _kNormalActionColor = Color(0xFF48484A);
 const Color _kToggledColor = Color(0xFFE8E8E8);
+
+/// Same green as the accept button: the 'Encrypted' badge in the
+/// top-left label pops against the dim base style.
+const Color _kEncryptedColor = Color(0xFF34C759);
 
 
 /// Breathing halo around the avatar while waiting for the peer.

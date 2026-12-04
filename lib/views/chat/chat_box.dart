@@ -456,7 +456,7 @@ class _HistoryAdapter with SectionAdapterMixin, Logging {
         return ContentViewHelper.getVideoContentView(ctx, content, envelope);
       } else if (content is AudioContent) {
         return ContentViewHelper.getAudioContentView(ctx, content, envelope);
-      } else if (content.getString('app') == VompContent.APP) {
+      } else if (content is CallRecordContent) {
         // voice call record: text with a phone icon
         return ContentViewHelper.getCallRecordView(ctx, content, envelope);
       }

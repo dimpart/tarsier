@@ -1,6 +1,8 @@
 import 'dart:async';
+import 'dart:io' show Platform;
 import 'dart:typed_data';
 
+import 'package:audio_session/audio_session.dart';
 import 'package:dim_flutter/dim_flutter.dart';
 
 
@@ -22,7 +24,7 @@ class CallEngine with Logging implements MagpieClientDelegate {
 
   final ID peer;
 
-  /// 1 = initiator, 2 = receiver
+  /// 1 = founder (the caller), 2 = receiver
   final int localId;
   final Uint8List meetingKey;
 
@@ -103,11 +105,42 @@ class CallEngine with Logging implements MagpieClientDelegate {
   /// a locally capable device.
   static OpusGateway? _pcm16OpusFactory({required int sampleRate, required int channels}) => null;
 
+  /// Configures the platform audio session for a call (or back to the
+  /// defaults when [callActive] is false). In communication mode the system
+  /// routes the call audio through the Bluetooth headset (SCO), falling
+  /// back to the built-in devices when no headset is around.
+  Future<void> _configureAudioSession(bool callActive) async {
+    try {
+      if (Platform.isAndroid) {
+        final android = AndroidAudioManager();
+        await android.setMode(callActive
+            ? AndroidAudioHardwareMode.inCommunication
+            : AndroidAudioHardwareMode.normal);
+        // bring the SCO link up explicitly; a no-op without a headset
+        await android.setBluetoothScoOn(callActive);
+      } else if (Platform.isIOS) {
+        final session = await AudioSession.instance;
+        await session.configure(AudioSessionConfiguration(
+          avAudioSessionCategory: AVAudioSessionCategory.playAndRecord,
+          avAudioSessionCategoryOptions:
+              AVAudioSessionCategoryOptions.allowBluetooth |
+                  AVAudioSessionCategoryOptions.defaultToSpeaker,
+        ));
+      }
+    } catch (error) {
+      // the call must never hang on an audio configuration failure
+      logWarning('failed to configure the audio session: $error');
+    }
+  }
+
   Future<void> start() async {
     if (_running) {
       return;
     }
     _running = true;
+    // route the call audio to the Bluetooth headset (if any) before the
+    // audio pipeline opens
+    await _configureAudioSession(true);
     // observe the data plane before the audio pipeline is up: the first
     // probe PONG may arrive earlier than the mic permission resolves,
     // and the 'pipelines ready' transition is one-shot
@@ -160,6 +193,8 @@ class CallEngine with Logging implements MagpieClientDelegate {
     _speaker = null;
     _codec?.destroy();
     _codec = null;
+    // release the audio session back to the default routing
+    await _configureAudioSession(false);
     _running = false;
   }
 

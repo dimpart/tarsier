@@ -314,17 +314,30 @@ void _sendText(BuildContext context, TextEditingController controller, Conversat
   shared.setConversationEditingText('', chat);
 }
 
-void _popupFunctionMenu(BuildContext context, Conversation chat) =>
-    Alert.actionSheet(context, null, null,
-      Alert.action(AppIcons.cameraIcon, 'Camera'),
-          () => openImagePickerWithSource(context, true, onRead: (path, jpeg) =>
-              _sendPickedImage(path, jpeg, chat)),
-      Alert.action(AppIcons.albumIcon, 'Album'),
-          () => openImagePickerWithSource(context, false, onRead: (path, jpeg) =>
-              _sendPickedImage(path, jpeg, chat)),
-      Alert.action(AppIcons.meetingDialIcon, 'Voice Call'),
-          () => _dialMeeting(chat),
-    );
+Future<void> _popupFunctionMenu(BuildContext context, Conversation chat) async {
+  // check whether the peer's client declares 'chat.dim.telecon';
+  // treated as not-supported by default (group conversations have no visa)
+  bool telecon = false;
+  if (chat.isUser) {
+    GlobalVariable shared = GlobalVariable();
+    var facebook = shared.facebook;
+    var docs = await facebook.getDocuments(chat.identifier);
+    telecon = Caps.telecon.supportedOn(docs);
+  }
+  if (!context.mounted) {
+    return;
+  }
+  Alert.actionSheet(context, null, null,
+    Alert.action(AppIcons.cameraIcon, 'Camera'),
+        () => openImagePickerWithSource(context, true, onRead: (path, jpeg) =>
+            _sendPickedImage(path, jpeg, chat)),
+    Alert.action(AppIcons.albumIcon, 'Album'),
+        () => openImagePickerWithSource(context, false, onRead: (path, jpeg) =>
+            _sendPickedImage(path, jpeg, chat)),
+    telecon ? Alert.action(AppIcons.meetingDialIcon, 'Voice Call') : null,
+        () => _dialMeeting(chat),
+  );
+}
 
 void _sendPickedImage(String path, Uint8List jpeg, Conversation chat) =>
     adjustImage(jpeg, 2048, (Uint8List data) async {

@@ -183,7 +183,7 @@ abstract class ContentViewHelper {
     );
   }
 
-  static Widget getCallRecordView(BuildContext ctx, Content content, Envelope envelope) {
+  static Widget getCallRecordView(BuildContext ctx, CallRecordContent content, Envelope envelope) {
     // action - delete only: the record is synthesized locally on each
     // side, so the peer has no trace to match a recall against
     deleteMessage() => _deleteMessage(ctx, content, envelope);

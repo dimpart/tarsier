@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:dim_flutter/dim_flutter.dart';
 import 'package:stargate/fsm.dart';
 
 ///  Call states
@@ -119,9 +120,13 @@ class CallStateBuilder {
     state.addTransition(CallTransition(CallStateOrder.connecting, (ctx, now) {
       return ctx.accepted;
     }));
-    // inviting -> ended: the peer rejected / canceled / is busy
+    // inviting -> ended: the peer rejected / canceled / is busy / 'failed'
     state.addTransition(CallTransition(CallStateOrder.ended, (ctx, now) {
       return ctx.peerBye;
+    }));
+    // inviting -> ended: the same-account glare lost (my own 'start')
+    state.addTransition(CallTransition(CallStateOrder.ended, (ctx, now) {
+      return ctx.standDown;
     }));
     // inviting -> ended: the user canceled
     state.addTransition(CallTransition(CallStateOrder.ended, (ctx, now) {
@@ -131,7 +136,7 @@ class CallStateBuilder {
     state.addTransition(CallTransition(CallStateOrder.ended, (ctx, now) {
       DateTime? t = ctx.dialTime;
       if (t != null && now.difference(t) >= CallTimeouts.ringing) {
-        ctx.endReason = 'No answer.';
+        ctx.endReason = VompContent.REASON_NO_ANSWER;
         return true;
       }
       return false;
@@ -141,10 +146,15 @@ class CallStateBuilder {
 
   CallFsmState waiting() {
     CallFsmState state = CallFsmState(CallStateOrder.waiting);
-    // waiting -> connecting: the local user accepted, or the caller's
-    // 'start' command arrived first (signaling.md section 3)
+    // waiting -> connecting: the local user accepted
     state.addTransition(CallTransition(CallStateOrder.connecting, (ctx, now) {
-      return ctx.accepted || ctx.startReceived;
+      return ctx.accepted;
+    }));
+    // waiting -> ended: the call was answered on another device of mine
+    // (own accept/start), or the peer's 'start' arrived while this device
+    // never accepted (multi-device fallback, fsm.md section 4 #7b)
+    state.addTransition(CallTransition(CallStateOrder.ended, (ctx, now) {
+      return ctx.standDown;
     }));
     // waiting -> ended: the peer canceled
     state.addTransition(CallTransition(CallStateOrder.ended, (ctx, now) {
@@ -158,7 +168,7 @@ class CallStateBuilder {
     state.addTransition(CallTransition(CallStateOrder.ended, (ctx, now) {
       DateTime? t = ctx.dialTime;
       if (t != null && now.difference(t) >= CallTimeouts.ringing) {
-        ctx.endReason = 'Missed call.';
+        ctx.endReason = VompContent.REASON_MISSED_CALL;
         return true;
       }
       return false;
@@ -185,7 +195,7 @@ class CallStateBuilder {
     // connecting -> ended: the data plane never came up
     state.addTransition(CallTransition(CallStateOrder.ended, (ctx, now) {
       if (_isExpired(ctx.currentState, now, CallTimeouts.connecting)) {
-        ctx.endReason = 'Connection failed.';
+        ctx.endReason = VompContent.REASON_CONNECT_FAILED;
         return true;
       }
       return false;
@@ -223,7 +233,7 @@ class CallStateBuilder {
     // reconnecting -> ended: the peer is gone for good
     state.addTransition(CallTransition(CallStateOrder.ended, (ctx, now) {
       if (ctx.silence(now) >= CallTimeouts.lost) {
-        ctx.endReason = 'Connection lost.';
+        ctx.endReason = VompContent.REASON_CONNECT_LOST;
         return true;
       }
       return false;
@@ -293,28 +303,29 @@ class CallStateMachine extends AutoMachine<CallStateMachine, CallTransition, Cal
   /// when the invitation was sent (caller) or received (callee)
   DateTime? dialTime;
 
-  /// why the call ended: 'Rejected.', 'Canceled.', 'Busy.', 'Connection
-  /// lost.', 'Connection failed.', 'No answer.', 'Hang up.' - read by the
-  /// controller when the 'ended' state is entered
+  /// why the call ended by a machine-synthesized judgment (one of the
+  /// [VompContent.REASON_*] keys, translated at display time) - read by
+  /// the controller when the 'ended' state is entered; user-action
+  /// endings keep it null (their records are written by the bridge code)
   String? endReason;
 
   // ---- latched one-shot requests ----
 
   bool _dialRequested = false;
   DateTime? _invitationAt;    // dial envelope time carried by the invitation
-  bool _startReceived = false;
   bool _accepted = false;
   bool _hangupRequested = false;
   bool _peerBye = false;
+  bool _standDown = false;
 
   // ---- read-only views for the transition evaluators ----
 
   bool get dialRequested => _dialRequested;
   bool get invitationReceived => _invitationAt != null;
-  bool get startReceived => _startReceived;
   bool get accepted => _accepted;
   bool get hangupRequested => _hangupRequested;
   bool get peerBye => _peerBye;
+  bool get standDown => _standDown;
 
   // ---- requests (called by the controller) ----
 
@@ -339,10 +350,9 @@ class CallStateMachine extends AutoMachine<CallStateMachine, CallTransition, Cal
   }
 
   /// the caller's 'start' command arrived (the callee may still be waiting)
-  void startArrived() {
-    _startReceived = true;
-    _fire();
-  }
+  /// - the FSM transition is gone (multi-device: a start on an unaccepted
+  /// device means the call was answered elsewhere, see requestStandDown),
+  /// the controller injects the engine key in connecting directly.
 
   /// the local user hangs up / rejects / cancels - the record is saved by
   /// the initiating bridge code, endReason stays null
@@ -354,6 +364,14 @@ class CallStateMachine extends AutoMachine<CallStateMachine, CallTransition, Cal
   /// the peer rejected / canceled / is busy / hung up (no local record)
   void peerByeArrived() {
     _peerBye = true;
+    _fire();
+  }
+
+  /// another device of my account answered (own accept/start), the
+  /// same-account glare lost, or the peer's 'start' arrived while this
+  /// device never accepted - my window closes silently (no record)
+  void requestStandDown() {
+    _standDown = true;
     _fire();
   }
 
@@ -378,25 +396,24 @@ class CallStateMachine extends AutoMachine<CallStateMachine, CallTransition, Cal
       _invitationAt = null;
     } else if (index == CallStateOrder.connecting.index) {
       _accepted = false;
-      _startReceived = false;
       // NOTE: lastReceived is NOT armed here - the engine (and with it
       // the first packets) starts later on the callee side; the bridge
       // re-arms it when starting the engine
     } else if (index == CallStateOrder.connected.index) {
       // wipe stale latches: signaling acts arriving during connecting
-      // (reject/cancel/busy/bye) are ignored by the current implementation
-      // and must not fire right after the connection is established
+      // (reject/cancel/busy/bye/failed) are ignored by the current
+      // implementation and must not fire right after the connection is
+      // established
       _accepted = false;
-      _startReceived = false;
       _peerBye = false;
     } else if (index == CallStateOrder.idle.index) {
       // back home - clear everything for the next call
       _dialRequested = false;
       _invitationAt = null;
-      _startReceived = false;
       _accepted = false;
       _hangupRequested = false;
       _peerBye = false;
+      _standDown = false;
       dialTime = null;
       endReason = null;
       dataPlaneReady = false;
