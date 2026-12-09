@@ -125,6 +125,8 @@ class CallEngine with Logging implements MagpieClientDelegate {
           avAudioSessionCategoryOptions:
               AVAudioSessionCategoryOptions.allowBluetooth |
                   AVAudioSessionCategoryOptions.defaultToSpeaker,
+          // the voice-chat profile: engages the system echo cancellation
+          avAudioSessionMode: AVAudioSessionMode.voiceChat,
         ));
       }
     } catch (error) {
@@ -319,11 +321,11 @@ class CallEngine with Logging implements MagpieClientDelegate {
       return;
     }
     VoiceFrame? frame = codec.decodeFrame(packet.payload);
-    if (frame == null) {
-      return; // KEEPALIVE or malformed
+    while (frame != null) {
+      _speaker?.push(frame.pcm);
+      frame = codec.dequeueFrame();
     }
     _logDownFrame(packet.payload);
-    _speaker?.push(frame.pcm);
   }
 
   @override

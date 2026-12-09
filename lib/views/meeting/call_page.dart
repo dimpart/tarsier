@@ -114,7 +114,11 @@ class _CallPageState extends State<CallPage> {
       case CallState.reconnecting:
         return '${'Reconnecting'.tr}...';
       case CallState.ended:
-        return 'Call Ended'.tr;
+        // a talked call keeps its duration on the ending screen
+        if (_connectedTime == null) {
+          return 'Call Ended'.tr;
+        }
+        return '${'Call Ended'.tr} ($_duration)';
       default:
         return '';
     }
@@ -123,8 +127,8 @@ class _CallPageState extends State<CallPage> {
   /// Path display while talking, one line per direction (the two ends
   /// rank their pipes independently, so they may differ), with the
   /// 'Encrypted' badge highlighted:
-  ///   '↓ Direct · Encrypted · 12.5 KB/s'  - the path the peer sends on
-  ///   '↑ Direct · Encrypted · 11.2 KB/s'  - my own send path
+  ///   '↓ Direct · Encrypted · Bandwidth usage 12.5 KB/s'  - incoming
+  ///   '↑ Direct · Encrypted · Bandwidth usage 11.2 KB/s'  - my send path
   /// Polled every second, so a mid-call path change shows up here.
   TextSpan? get _connectionSpan {
     ID? peer = _controller.peer;
@@ -140,7 +144,7 @@ class _CallPageState extends State<CallPage> {
       TextSpan(text: '$arrow${direct ? 'Direct'.tr : 'Bridged'.tr}'),
       const TextSpan(text: ' · '),
       TextSpan(text: 'Encrypted'.tr, style: const TextStyle(color: _kEncryptedColor)),
-      if (speed.isNotEmpty) TextSpan(text: ' · $speed'),
+      if (speed.isNotEmpty) TextSpan(text: ' · ${'Bandwidth usage'.tr} $speed'),
     ]);
     final lines = <InlineSpan>[];
     if (inbound != null) {

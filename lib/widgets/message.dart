@@ -92,18 +92,21 @@ abstract class ContentViewUtils {
     );
   }
 
-  static Widget getCallRecordView(CallRecordContent content, ID sender, {
+  static Widget getCallRecordView(CallCommand content, ID sender, {
     required GestureLongPressCallback? onLongPress,
   }) {
-    String text = DefaultMessageBuilder().getCallRecordText(content, sender);
     bool mine = sender == currentUser?.identifier;
+    String text = DefaultMessageBuilder().getCallRecordText(content, sender, mine: mine);
     Color color = getTextColor(sender);
+    // icon follows the content type: voice call (0x84) / video call (0x86)
+    IconData icon = content is VideoCallCommand
+        ? AppIcons.videoCallIcon : AppIcons.voiceCallIcon;
     Widget view = Row(
       mainAxisSize: MainAxisSize.min,
       children: [
-        Icon(AppIcons.meetingDialIcon, size: 20, color: color),
+        Icon(icon, size: 20, color: color),
         const SizedBox(width: 6),
-        Flexible(child: SelectableText(text, style: TextStyle(color: color))),
+        Flexible(child: Text(text, style: TextStyle(color: color))),
       ],
     );
     if (onLongPress == null) {

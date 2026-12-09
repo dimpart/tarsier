@@ -127,7 +127,12 @@ class _InputState extends State<ChatInputTray> implements lnc.Observer {
       //
       if (showFunctionIcon)
         CupertinoButton(
-          onPressed: () => _popupFunctionMenu(context, widget.info),
+          onPressed: () {
+            // warm up the bridges while the user picks a function: the
+            // NAT mappings / server records may have died in background
+            MagpieClient.instance.resume();
+            _popupFunctionMenu(context, widget.info);
+          },
           child: const Icon(AppIcons.chatFunctionIcon),
         ),
       if (showSendIcon)
@@ -334,9 +339,21 @@ Future<void> _popupFunctionMenu(BuildContext context, Conversation chat) async {
     Alert.action(AppIcons.albumIcon, 'Album'),
         () => openImagePickerWithSource(context, false, onRead: (path, jpeg) =>
             _sendPickedImage(path, jpeg, chat)),
-    telecon ? Alert.action(AppIcons.meetingDialIcon, 'Voice Call') : null,
-        () => _dialMeeting(chat),
+    telecon ? Alert.action(AppIcons.voiceCallIcon, 'Voice Call') : null,
+        () => _dialMeeting(context, chat),
   );
+}
+
+void _dialMeeting(BuildContext context, Conversation chat) {
+  Log.info('dial meeting with: ${chat.identifier}');
+  // check the microphone permission before dialing, same as the voice
+  // message recorder does
+  PermissionCenter().requestMicrophonePermissions(context, onGranted: (context) {
+    var nc = lnc.NotificationCenter();
+    nc.postNotification(NotificationNames.kMeetingDialClicked, chat, {
+      'ID': chat.identifier,
+    });
+  });
 }
 
 void _sendPickedImage(String path, Uint8List jpeg, Conversation chat) =>
@@ -352,14 +369,6 @@ void _sendPickedImage(String path, Uint8List jpeg, Conversation chat) =>
       shared.emitter.sendPicture(data, filename: 'image.jpeg', thumbnail: thumbnail,
         receiver: chat.identifier,);
     });
-
-void _dialMeeting(Conversation chat) {
-  Log.info('dial meeting with: ${chat.identifier}');
-  var nc = lnc.NotificationCenter();
-  nc.postNotification(NotificationNames.kMeetingDialClicked, chat, {
-    'ID': chat.identifier,
-  });
-}
 
 void _sendVoice(Uint8List data, double duration, Conversation chat) =>
     GlobalVariable().emitter.sendVoice(data, filename: 'voice.mp4', duration: duration,

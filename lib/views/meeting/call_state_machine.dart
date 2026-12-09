@@ -42,11 +42,28 @@ enum CallStateOrder {
 
 ///  Deadlines for the transient states (protocol.md section 3.4)
 class CallTimeouts {
-  static const Duration ringing = Duration(seconds: 45);
-  static const Duration connecting = Duration(seconds: 10);
+  /// Single source of truth: the record renderer derives the
+  /// no-answer / missed-call text from the same constant.
+  static const Duration ringing = CallCommand.ringingTimeout;
+
+  /// Aligned with the SIP Timer B (32s): must stay within the magpie
+  /// handshake budget (handshake_retry_limit x handshake_interval),
+  /// see MagpieClient's config overrides.
+  static const Duration connecting = Duration(seconds: 32);
   static const Duration silent = Duration(seconds: 3);
   static const Duration lost = Duration(seconds: 30);
   static const Duration linger = Duration(seconds: 1);
+}
+
+///  Internal markers for the machine-driven endings. These are not
+///  wire values: the no-answer / missed-call / connect-failed records
+///  render from the dial/start timeouts at display time, only the
+///  dropped connection broadcasts a signaling ('dropped').
+abstract class CallEndReason {
+  static const String noAnswer = 'no-answer';
+  static const String missedCall = 'missed-call';
+  static const String connectFailed = 'connect-failed';
+  static const String connectLost = 'connect-lost';
 }
 
 typedef CallTransitionEval = bool Function(CallStateMachine ctx, DateTime now);
@@ -136,7 +153,7 @@ class CallStateBuilder {
     state.addTransition(CallTransition(CallStateOrder.ended, (ctx, now) {
       DateTime? t = ctx.dialTime;
       if (t != null && now.difference(t) >= CallTimeouts.ringing) {
-        ctx.endReason = VompContent.REASON_NO_ANSWER;
+        ctx.endReason = CallEndReason.noAnswer;
         return true;
       }
       return false;
@@ -168,7 +185,7 @@ class CallStateBuilder {
     state.addTransition(CallTransition(CallStateOrder.ended, (ctx, now) {
       DateTime? t = ctx.dialTime;
       if (t != null && now.difference(t) >= CallTimeouts.ringing) {
-        ctx.endReason = VompContent.REASON_MISSED_CALL;
+        ctx.endReason = CallEndReason.missedCall;
         return true;
       }
       return false;
@@ -195,7 +212,7 @@ class CallStateBuilder {
     // connecting -> ended: the data plane never came up
     state.addTransition(CallTransition(CallStateOrder.ended, (ctx, now) {
       if (_isExpired(ctx.currentState, now, CallTimeouts.connecting)) {
-        ctx.endReason = VompContent.REASON_CONNECT_FAILED;
+        ctx.endReason = CallEndReason.connectFailed;
         return true;
       }
       return false;
@@ -233,7 +250,7 @@ class CallStateBuilder {
     // reconnecting -> ended: the peer is gone for good
     state.addTransition(CallTransition(CallStateOrder.ended, (ctx, now) {
       if (ctx.silence(now) >= CallTimeouts.lost) {
-        ctx.endReason = VompContent.REASON_CONNECT_LOST;
+        ctx.endReason = CallEndReason.connectLost;
         return true;
       }
       return false;
@@ -304,7 +321,7 @@ class CallStateMachine extends AutoMachine<CallStateMachine, CallTransition, Cal
   DateTime? dialTime;
 
   /// why the call ended by a machine-synthesized judgment (one of the
-  /// [VompContent.REASON_*] keys, translated at display time) - read by
+  /// [CallCommand.REASON_*] keys, translated at display time) - read by
   /// the controller when the 'ended' state is entered; user-action
   /// endings keep it null (their records are written by the bridge code)
   String? endReason;

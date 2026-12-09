@@ -354,7 +354,7 @@ class _HistoryAdapter with SectionAdapterMixin, Logging {
       // create content frame
       // (no send flag for my call records: they are synthesized
       //  locally and never transmitted)
-      bool isNotCallRecord = content.getString('app') != VompContent.APP;
+      bool isNotCallRecord = content is! CallCommand;
       contentView = _getContentFrame(context, sender, mainFlex, isMine,
         image: AvatarFactory().getAvatarView(sender),
         name: nameLabel,
@@ -456,7 +456,7 @@ class _HistoryAdapter with SectionAdapterMixin, Logging {
         return ContentViewHelper.getVideoContentView(ctx, content, envelope);
       } else if (content is AudioContent) {
         return ContentViewHelper.getAudioContentView(ctx, content, envelope);
-      } else if (content is CallRecordContent) {
+      } else if (content is CallCommand) {
         // voice call record: text with a phone icon
         return ContentViewHelper.getCallRecordView(ctx, content, envelope);
       }

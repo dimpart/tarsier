@@ -13,9 +13,7 @@ import 'package:dim_flutter/lnc.dart' as lnc;
 
 import 'call_engine.dart';
 import 'call_page.dart';
-import 'call_recorder.dart';
 import 'call_state_machine.dart';
-import 'call_tracker.dart';
 
 
 /// Calling states:
@@ -94,22 +92,17 @@ class CallController extends ChangeNotifier
   ID? _meeting;
   ID? get meeting => _meeting;
 
-  /// writes the records of the current call: created when the meeting
-  /// starts (call/invited), dropped when the window dismisses - it
-  /// snapshots (peer, founder), so a late save never misses the reset.
-  /// The records belong to the founder (who dialed out), so both sides
-  /// see the same attribution (A dialed, B rejected => the 'Call
-  /// rejected by B.' record is A's message on both sides).
-  CallRecorder? _recorder;
+  /// Meeting serial number: the 'sn' of the dial signaling (recorded by
+  /// the caller when dialing out, by the callee when the dial arrives).
+  /// Every following signaling of this meeting overrides its 'sn' with
+  /// this value, so DIMP treats them as updates of one message and the
+  /// chat box keeps only the latest record visible (one call, one record).
+  int? _msn;
 
   /// the dressed sender of the inbound dial ('name@address/terminal'):
   /// the accept signaling is addressed back to this device, so only the
   /// answering caller device enters the start flow (protocol.md §3.6.4)
   ID? _replyTo;
-
-  /// passive tracker: keeps the terminal call records on this device for
-  /// calls whose window it never owned (protocol.md §3.6.3)
-  final CallTracker _tracker = CallTracker();
 
   /// the caller's port info parsed from the inbound dial: the peer
   /// pipelines are built when the start command arrives (start-driven,
@@ -276,14 +269,15 @@ class CallController extends ChangeNotifier
     _meeting = meeting;
     _dialing = false; // from here on the meeting itself guards re-entry
     _peer = peer;
-    _recorder = CallRecorder(peer: peer, founder: me.identifier);
     _localId = 1;
     // 45s ringing deadline is armed by the machine (see CallTimeouts)
     _machine.requestDial();
     unawaited(_popup());
     // my own port info: the bridge sessions may still be re-handshaking
-    // after the app returns from background - wait briefly, an empty port
-    // info makes the media setup fail ('Connection failed')
+    // after the app returns from background - resume() re-dials the stale
+    // bridges (or rebinds the dead socket), then wait briefly below - an
+    // empty port info makes the media setup fail ('Connection failed')
+    MagpieClient.instance.resume();
     await _waitForBridges();
     // the user may have canceled during the wait above: do not send a
     // dial for an already-aborted call. NOTE: check the machine's
@@ -300,11 +294,14 @@ class CallController extends ChangeNotifier
       logWarning('no ready bridge before dialing: $peer');
     }
     // send act='dial' with members, port info and proposed media
-    unawaited(shared.emitter.sendContent(VompContent.dial(meeting,
+    VoiceCallCommandFactory callFactory = sharedMessageExtensions.voiceCallFactory;
+    VoiceCallCommand dial = callFactory.dial(meeting,
       members: [me.identifier, peer],
       bridges: _packBridges(myBridges),
       sockets: _packSockets(mySockets),
-      media: media), receiver: peer));
+      media: media);
+    _msn = dial.sn; // the following signaling overrides 'sn' with it
+    unawaited(shared.emitter.sendContent(dial, receiver: peer));
   }
 
   /// State 2: got an invitation from the peer, waiting for answering.
@@ -312,15 +309,17 @@ class CallController extends ChangeNotifier
   /// [media] is the audio params proposed by the dial (signaling.md section 1).
   /// [replyTo] is the dial sender's dressed device ID - the accept
   /// signaling is addressed back to it (protocol.md §3.6.4).
-  Future<void> invited(ID peer, {ID? meeting, DateTime? dialTime, Map? media, ID? replyTo}) async {
+  /// [sn] is the dial's serial number - the meeting serial number: every
+  /// following signaling of this call overrides its 'sn' with it.
+  Future<void> invited(ID peer, {ID? meeting, int? sn, DateTime? dialTime, Map? media, ID? replyTo}) async {
     if (_meeting != null) {
       assert(false, 'call window is showing for: $_peer');
       return;
     }
     _meeting = meeting;
+    _msn = sn;
     _peer = peer;
     _replyTo = replyTo;
-    _recorder = CallRecorder(peer: peer, founder: peer);
     _localId = 2;
     _proposedMedia = media;
     // the 45s ringing deadline counts from the dial envelope time
@@ -363,7 +362,7 @@ class CallController extends ChangeNotifier
     // accept sync (stand-down)
     ID? receiver = _replyTo ?? peer;
     if (receiver != null) {
-      await GlobalVariable().emitter.sendContent(VompContent.accept(meeting,
+      await _sendSignaling(sharedMessageExtensions.voiceCallFactory.accept(meeting,
         bridges: _packBridges(myBridges),
         sockets: _packSockets(mySockets),
         media: media), receiver: receiver);
@@ -385,9 +384,7 @@ class CallController extends ChangeNotifier
     }
     if (_state == CallState.inviting) {
       // still ringing: abort with act='cancel'
-      VompContent content = VompContent.cancel(meeting);
-      await _sendSignaling(content);
-      await _recorder!.saveVompContent(content, sent: true);
+      await _sendSignaling(sharedMessageExtensions.voiceCallFactory.cancel(meeting));
       _machine.requestHangup();
       return;
     }
@@ -396,9 +393,8 @@ class CallController extends ChangeNotifier
     // waiting, anything else would leave it talking to thin air
     double seconds = _talkSince == null
         ? 0 : DateTime.now().difference(_talkSince!).inMilliseconds / 1000;
-    VompContent content = VompContent.bye(meeting, duration: seconds);
-    await _sendSignaling(content);
-    await _recorder!.saveVompContent(content, sent: true);
+    await _sendSignaling(sharedMessageExtensions.voiceCallFactory.bye(meeting,
+        duration: seconds));
     _machine.requestHangup();
   }
 
@@ -414,9 +410,7 @@ class CallController extends ChangeNotifier
       return;
     }
     // send act='reject' to decline the invitation
-    VompContent content = VompContent.reject(meeting);
-    await _sendSignaling(content);
-    await _recorder!.saveVompContent(content, sent: true);
+    await _sendSignaling(sharedMessageExtensions.voiceCallFactory.reject(meeting));
     _machine.requestHangup();
   }
 
@@ -434,9 +428,8 @@ class CallController extends ChangeNotifier
     // send act='bye' with the sender-measured talk seconds
     double seconds = _talkSince == null
         ? 0 : DateTime.now().difference(_talkSince!).inMilliseconds / 1000;
-    VompContent content = VompContent.bye(meeting, duration: seconds);
-    await _sendSignaling(content);
-    await _recorder!.saveVompContent(content, sent: true);
+    await _sendSignaling(sharedMessageExtensions.voiceCallFactory.bye(meeting,
+        duration: seconds));
     _machine.requestHangup();
   }
 
@@ -480,7 +473,7 @@ class CallController extends ChangeNotifier
   Future<void> _handleVompCommand(Map? userInfo) async {
     ID? sender = userInfo?['sender'];
     String? act = userInfo?['action'];
-    VompContent? vomp = userInfo?['content'];
+    CallCommand? vomp = userInfo?['content'];
     if (sender == null || act == null || vomp == null) {
       assert(false, 'vomp command error: $userInfo');
       return;
@@ -495,12 +488,12 @@ class CallController extends ChangeNotifier
     // the sync_message path, the peer's via the Station fan-out - classify
     // by sender first (protocol.md §3.6.0)
     if (sender.isSameAs(me.identifier)) {
-      await _handleOwnSignal(act, vomp, me: me.identifier);
+      await _handleOwnSignal(act, vomp);
       return;
     }
     // peer signaling below: it drives my call window's state machine
     if (_meeting != null) {
-      if (act == VompContent.ACT_DIAL) {
+      if (act == CallCommand.ACT_DIAL) {
         // a new call arrives while I am calling/talking: auto-reply
         // 'busy' instead of dropping it (protocol.md section 3.3)
         await _dialArrived(sender, vomp, me: me.identifier);
@@ -512,52 +505,45 @@ class CallController extends ChangeNotifier
         logWarning('drop foreign command: $act, meeting: ${vomp.meeting}, sender: $sender');
         return;
       }
-    } else if (act != VompContent.ACT_DIAL) {
-      // no call window: the tracker keeps the terminal records
-      if (_isTerminalAct(act)) {
-        await _tracker.onTerminal(act, vomp, own: false);
-      }
+    } else if (act != CallCommand.ACT_DIAL) {
+      // no call window: the wire command itself is the terminal record
+      // (saved with the dial's 'sn' by the messaging pipeline)
       return;
     }
     switch (act) {
-      case VompContent.ACT_DIAL:
+      case CallCommand.ACT_DIAL:
         await _dialArrived(sender, vomp, me: me.identifier);
         break;
 
-      case VompContent.ACT_ACCEPT:
-        // the call was answered: withdraw the tracker's pending
-        // no-answer derivation (it would otherwise fire at 50s and
-        // write an extra 'missed-call' record on long calls)
-        _tracker.onAnswerEvidence(vomp.meeting);
+      case CallCommand.ACT_ACCEPT:
         await _acceptArrived(sender, vomp);
         break;
 
-      case VompContent.ACT_START:
-        _tracker.onAnswerEvidence(vomp.meeting);
+      case CallCommand.ACT_START:
         _startArrived(sender, vomp);
         break;
 
-      case VompContent.ACT_REJECT:
+      case CallCommand.ACT_REJECT:
         _rejectArrived(sender, vomp);
         break;
 
-      case VompContent.ACT_CANCEL:
+      case CallCommand.ACT_CANCEL:
         _cancelArrived(sender, vomp);
         break;
 
-      case VompContent.ACT_BYE:
+      case CallCommand.ACT_BYE:
         _byeArrived(sender, vomp);
         break;
 
-      case VompContent.ACT_BUSY:
+      case CallCommand.ACT_BUSY:
         _busyArrived(sender, vomp);
         break;
 
-      case VompContent.ACT_FAILED:
-        await _failedArrived(sender, vomp);
+      case CallCommand.ACT_DROPPED:
+        await _droppedArrived(sender, vomp);
         break;
 
-      case VompContent.ACT_UPDATE:
+      case CallCommand.ACT_UPDATE:
         // engine-level: refresh port info (updatePipelines), no UI
         // transition; skip when I'm no active participant (e.g. my other
         // terminal is still ringing): without an engine there is no
@@ -578,39 +564,31 @@ class CallController extends ChangeNotifier
 
   /// signaling from my own other terminals (sync_message path): it never
   /// drives this device's call window state, it only closes a phantom
-  /// window (the call was resolved elsewhere) and keeps the terminal
-  /// records via the tracker (protocol.md §3.6.2)
-  Future<void> _handleOwnSignal(String act, VompContent vomp,
-      {required ID me}) async {
+  /// window (the call was resolved elsewhere); the sync signaling itself
+  /// is the record (protocol.md §3.6.2)
+  Future<void> _handleOwnSignal(String act, CallCommand vomp) async {
     bool sameMeeting = _meeting != null && _meeting!.isSameAs(vomp.meeting);
     switch (act) {
-      case VompContent.ACT_DIAL:
-        _tracker.onDial(vomp, me); // snapshot for the later terminal records
+      case CallCommand.ACT_DIAL:
         return;
-      case VompContent.ACT_ACCEPT:
-      case VompContent.ACT_START:
-        // the call was answered (on another terminal of mine): withdraw
-        // the pending no-answer derivation of the dial - without this
-        // the 50s timer writes a false 'missed-call' record on this device
-        // while the sibling device is talking
-        _tracker.onAnswerEvidence(vomp.meeting);
+      case CallCommand.ACT_ACCEPT:
+      case CallCommand.ACT_START:
+        // the call was answered (on another terminal of mine): the sync
+        // signaling itself is the record - silently stand down my window
         if (sameMeeting) {
-          _machine.requestStandDown(); // silently close my window
+          _machine.requestStandDown();
         }
         return;
-      case VompContent.ACT_REJECT:
-      case VompContent.ACT_BUSY:
-      case VompContent.ACT_CANCEL:
-      case VompContent.ACT_BYE:
-      case VompContent.ACT_FAILED:
+      case CallCommand.ACT_REJECT:
+      case CallCommand.ACT_BUSY:
+      case CallCommand.ACT_CANCEL:
+      case CallCommand.ACT_BYE:
+      case CallCommand.ACT_DROPPED:
         if (sameMeeting && (_state == CallState.waiting || _state == CallState.inviting)) {
           // my ringing/calling window: the call was resolved on another
-          // device of mine - keep the record, close the window silently
-          await _recorder?.saveVompContent(vomp, sent: true);
-          _tracker.markRecorded(vomp.meeting);
+          // device of mine - the sync signaling itself is the record,
+          // close the window silently
           _machine.peerByeArrived();
-        } else {
-          await _tracker.onTerminal(act, vomp, own: true);
         }
         return;
       default:
@@ -618,14 +596,26 @@ class CallController extends ChangeNotifier
     }
   }
 
-  static bool _isTerminalAct(String act) {
-    return act == VompContent.ACT_REJECT || act == VompContent.ACT_CANCEL
-        || act == VompContent.ACT_BYE || act == VompContent.ACT_BUSY
-        || act == VompContent.ACT_FAILED;
-  }
-
   /// 'dial': ring when idle, auto-reply 'busy' while calling/talking.
-  Future<void> _dialArrived(ID sender, VompContent vomp, {required ID me}) async {
+  Future<void> _dialArrived(ID sender, CallCommand vomp, {required ID me}) async {
+    GlobalVariable shared = GlobalVariable();
+    // non-friend: reject the call request at once - strangers are not
+    // allowed to ring me, no matter whether I am busy or not
+    List<ID> contacts = await shared.facebook.getContacts(me);
+    if (!sender.isContainedIn(contacts)) {
+      ID? meeting = vomp.meeting;
+      if (meeting != null) {
+        // the stranger act tells the caller's devices to render the
+        // non-friend record instead of a manual reject; the reply
+        // carries the dial's 'sn', so it updates the caller's record
+        // message instead of adding a new one
+        VoiceCallCommand content =
+            sharedMessageExtensions.voiceCallFactory.stranger(meeting);
+        content['sn'] = vomp.sn;
+        await shared.emitter.sendContent(content, receiver: sender);
+      }
+      return;
+    }
     if (_meeting != null) {
       ID? meeting = vomp.meeting;
       if (meeting != null && meeting.isSameAs(_meeting)) {
@@ -637,29 +627,25 @@ class CallController extends ChangeNotifier
       if (meeting != null) {
         // auto-reply 'busy' while waiting (ringing) or talking: the
         // reply goes to the DIALER, not to the peer of the current call;
-        // the record belongs to that dialer - it's their call
-        GlobalVariable shared = GlobalVariable();
-        VompContent content = VompContent.busy(meeting);
+        // the record belongs to that dialer - it's their call; the reply
+        // carries the dial's 'sn', so it updates the dialer's record
+        // message instead of adding a new one
+        VoiceCallCommand content =
+            sharedMessageExtensions.voiceCallFactory.busy(meeting);
+        content['sn'] = vomp.sn;
         await shared.emitter.sendContent(content, receiver: sender);
-        await CallRecorder(peer: sender.withoutTerminal(),
-            founder: sender.withoutTerminal())
-            .saveVompContent(content, sent: true);
       }
       return;
     }
     // late dial: the callee checks the envelope time, a signaling older
     // than the ringing timeout is dropped (only a chat record remains);
     // the record goes to the caller's chat box, attributed to the caller
-    // (no window is popped up, so there is no recorder for this call)
     DateTime sent = DateTime.now();
     num? time = vomp['time'];
     if (time != null) {
       sent = DateTime.fromMillisecondsSinceEpoch((time * 1000).toInt());
       if (DateTime.now().difference(sent) > _ringingTimeout) {
         logWarning('late dial ignored: $vomp');
-        // the terminal record is derived by the tracker's pending
-        // timeout (withdrawn when accept/start evidence shows up)
-        _tracker.onLateDial(vomp, me);
         return;
       }
     }
@@ -667,16 +653,19 @@ class CallController extends ChangeNotifier
     // pipelines yet - those come with the start command), snapshot the
     // caller's port info for the start-driven establishment, then popup
     // the incoming window
-    _tracker.onDial(vomp, me);
     _dialBridges = _parseBridges(vomp.magpieBridges);
     _dialSockets = _parseSockets(vomp.magpieSockets);
+    // resume right away: the recovery (re-dial / socket rebind) overlaps
+    // with the ringing time, so the bridges are ready when the user
+    // answers - not after
+    MagpieClient.instance.resume();
     MagpieClient.instance.connectBridges(vomp.magpieBridges ?? const []);
     await invited(sender.withoutTerminal(),
-      meeting: vomp.meeting, dialTime: sent, media: vomp.media, replyTo: sender);
+      meeting: vomp.meeting, sn: vomp.sn, dialTime: sent, media: vomp.media, replyTo: sender);
   }
 
   /// 'accept': I am the caller, flip to connecting.
-  Future<void> _acceptArrived(ID sender, VompContent vomp) async {
+  Future<void> _acceptArrived(ID sender, CallCommand vomp) async {
     ID? meeting = _meeting;
     if (_state != CallState.inviting || meeting == null) {
       assert(false, 'unexpected accept: state = $_state, sender = $sender');
@@ -697,7 +686,7 @@ class CallController extends ChangeNotifier
       // cannot proceed: end locally and unblock the caller, or both
       // sides hang (the caller in 'inviting', myself in 'connecting')
       logError('failed to get current user');
-      await _sendSignaling(VompContent.cancel(meeting));
+      await _sendSignaling(sharedMessageExtensions.voiceCallFactory.cancel(meeting));
       _machine.requestHangup();
       return;
     }
@@ -716,7 +705,7 @@ class CallController extends ChangeNotifier
       '2': sender.toString(),
     };
     _machine.requestAccept();
-    await _sendSignaling(VompContent.start(meeting,
+    await _sendSignaling(sharedMessageExtensions.voiceCallFactory.start(meeting,
       participants: participants,
       meetingKey: TransportableData.create(_meetingKey!),
       media: media));
@@ -725,7 +714,7 @@ class CallController extends ChangeNotifier
   }
 
   /// 'start': I am the callee, flip to connecting when still calling.
-  void _startArrived(ID sender, VompContent vomp) {
+  void _startArrived(ID sender, CallCommand vomp) {
     if (!sender.isSameAs(_peer)) {
       assert(false, 'unexpected start: state = $_state, sender = $sender');
       return;
@@ -763,35 +752,35 @@ class CallController extends ChangeNotifier
       _confirmedMedia = vomp.media ?? _confirmedMedia;
       _startEngine();
       // probe the data plane right away: the internal tick (10 s) may
-      // be too late for the CONNECTING deadline
-      MagpieClient.instance.keepAlive();
+      // be too late for the CONNECTING deadline; resume() also re-dials
+      // the stale bridges (or rebinds the socket when all went silent)
+      MagpieClient.instance.resume();
     }
   }
 
   /// 'reject': I am the caller, the peer declines the call.
-  void _rejectArrived(ID sender, VompContent vomp) {
+  void _rejectArrived(ID sender, CallCommand vomp) {
     if (_state != CallState.inviting || !sender.isSameAs(_peer)) {
       assert(false, 'unexpected reject: state = $_state, sender = $sender');
       return;
     }
-    unawaited(_recorder!.saveVompContent(vomp, sent: false));
+    // the wire reject itself is the record (saved with the dial's 'sn'
+    // by the messaging pipeline, rendered from the act/reason)
     _machine.peerByeArrived();
   }
 
   /// 'cancel': I am the callee, the caller gives up while ringing.
-  void _cancelArrived(ID sender, VompContent vomp) {
+  void _cancelArrived(ID sender, CallCommand vomp) {
     if ((_state != CallState.waiting && _state != CallState.connecting)
         || !sender.isSameAs(_peer)) {
       assert(false, 'unexpected cancel: state = $_state, sender = $sender');
       return;
     }
-    unawaited(_recorder!.saveVompContent(vomp, sent: false));
-    _tracker.markRecorded(vomp.meeting);
     _machine.peerByeArrived();
   }
 
   /// 'bye': the peer hung up.
-  void _byeArrived(ID sender, VompContent vomp) {
+  void _byeArrived(ID sender, CallCommand vomp) {
     // the bye also arrives while I am 'connecting' (the peer canceled
     // while my engine was still coming up) or 'reconnecting' (the peer
     // hung up while my downlink was silent): waiting for the watchdogs
@@ -803,57 +792,50 @@ class CallController extends ChangeNotifier
       assert(false, 'unexpected bye: state = $_state, sender = $sender');
       return;
     }
-    // the record is mine to save - the shared lib cannot tell the
-    // founder; the recorder snapshots (peer, founder), so the async
-    // save survives the window's dismissal below
-    unawaited(_recorder!.saveVompContent(vomp, sent: false));
-    _tracker.markRecorded(vomp.meeting);
+    // the wire bye itself is the record (saved with the dial's 'sn' by
+    // the messaging pipeline, rendered from the act/duration)
     _machine.peerByeArrived();
   }
 
-  /// 'failed': the machine-decided terminal broadcast - end the FSM and
-  /// synthesize the role-dependent record (the local timeout may have
-  /// written it already: endReason != null → first-wins skips). The
-  /// endReason stays null here, so enterState will not re-save.
-  Future<void> _failedArrived(ID sender, VompContent vomp) async {
+  /// 'dropped': the machine-decided terminal broadcast - end the FSM;
+  /// the broadcast itself is the record on every device (saved with the
+  /// dial's 'sn', rendered from the act with the role resolved at
+  /// display time). The endReason stays null here, so enterState will
+  /// not re-save.
+  Future<void> _droppedArrived(ID sender, CallCommand vomp) async {
     if (machine.endReason != null) {
       _machine.peerByeArrived();
       return;
     }
-    String? reason = vomp.reason;
-    String? text;
-    if (reason == VompContent.REASON_NO_ANSWER) {
-      // this device is on the receiver side of the caller's no-answer
-      text = VompContent.REASON_MISSED_CALL;
-    } else if (reason == VompContent.REASON_CONNECT_FAILED
-        || reason == VompContent.REASON_CONNECT_LOST) {
-      text = reason!;
-    } else {
-      return;
-    }
-    await _recorder?.saveVompReason(text);
-    _tracker.markRecorded(vomp.meeting);
     _machine.peerByeArrived();
   }
 
   /// 'busy': I am the caller, the peer is ringing or talking elsewhere.
-  void _busyArrived(ID sender, VompContent vomp) {
+  void _busyArrived(ID sender, CallCommand vomp) {
     if (_state != CallState.inviting || !sender.isSameAs(_peer)) {
       assert(false, 'unexpected busy: state = $_state, sender = $sender');
       return;
     }
-    unawaited(_recorder!.saveVompContent(vomp, sent: false));
     _machine.peerByeArrived();
   }
 
   /// Send the signaling to the current peer.
   /// [receiver] - override the default (bare) peer: the accept goes to
   /// the dialing device's terminal (targeted reply-to, §3.6.4).
-  Future<void> _sendSignaling(VompContent? content, {ID? receiver}) async {
+  Future<void> _sendSignaling(VoiceCallCommand? content, {ID? receiver}) async {
     ID? peer = receiver ?? _peer;
     if (content == null || peer == null) {
       logError('failed to send signaling: $content, peer: $peer');
       return;
+    }
+    // all signaling of this meeting share the dial's sn, so DIMP updates
+    // the same message and the chat box shows only the latest record -
+    // except the 'update' (a transport refresh, it keeps its own 'sn')
+    if (content.action != CallCommand.ACT_UPDATE) {
+      int? msn = _msn;
+      if (msn != null) {
+        content['sn'] = msn;
+      }
     }
     GlobalVariable shared = GlobalVariable();
     await shared.emitter.sendContent(content, receiver: peer);
@@ -1053,33 +1035,27 @@ class CallController extends ChangeNotifier
     } else if (index == CallStateOrder.ended.index) {
       // tear the audio pipeline down on every ending path
       unawaited(_stopEngine());
-      // the machine-generated endings (timeouts / lost) carry their
-      // record text; user/peer initiated ones saved it already
       String? reason = ctx.endReason;
-      // machine-decided endings broadcast 'failed' so that every other
-      // device of both accounts keeps a terminal record too (fsm.md §4
-      // #6/#13/#19); the callee's 'missed-call' is derived locally on
-      // each ringing device, no broadcast needed
-      String? failReason;
-      if (reason != null && reason != VompContent.REASON_MISSED_CALL) {
-        failReason = reason; // no-answer / connect-failed / connect-lost
+      // no-answer / missed-call / connect-failed need no broadcast: their
+      // records derive from the dial/start itself at display time (see
+      // getCallRecordText); only the lost connection broadcasts a 'dropped',
+      // with the locally measured talk duration so that every device of
+      // both accounts renders the same record
+      if (reason == CallEndReason.connectLost && _meeting != null) {
+        double talkSeconds = _talkSince == null
+            ? 0 : DateTime.now().difference(_talkSince!).inMilliseconds / 1000;
+        unawaited(_sendSignaling(sharedMessageExtensions.voiceCallFactory.dropped(_meeting!,
+            duration: talkSeconds)));
       }
-      if (failReason != null && _meeting != null) {
-        unawaited(_sendSignaling(VompContent.failed(_meeting!, reason: failReason)));
-      }
-      if (reason != null) {
-        if (reason == VompContent.REASON_CONNECT_FAILED) {
-          // diagnostic: the candidate paths at the deadline
-          final lines = <String>[];
-          for (var s in pipelineStatus()) {
-            lines.add('${s.bridge ? 'Bridge' : 'Direct'} ${s.remote.host}'
-                '${s.ready ? ' ready' : ' down'}');
-          }
-          logWarning('connecting timeout: '
-              '${lines.isEmpty ? 'no candidate paths registered' : lines.join('; ')}');
+      if (reason == CallEndReason.connectFailed) {
+        // diagnostic: the candidate paths at the deadline
+        final lines = <String>[];
+        for (var s in pipelineStatus()) {
+          lines.add('${s.bridge ? 'Bridge' : 'Direct'} ${s.remote.host}'
+              '${s.ready ? ' ready' : ' down'}');
         }
-        await _recorder!.saveVompReason(reason);
-        _tracker.markRecorded(_meeting);
+        logError('[magpie] connecting timeout: '
+            '${lines.isEmpty ? 'no candidate paths registered' : lines.join(';')}');
       }
     }
   }
@@ -1134,7 +1110,7 @@ class CallController extends ChangeNotifier
       // push my fresh port info to the peer (signaling.md section 8)
       List<BridgeEntry> bridges = MagpieClient.instance.myBridges;
       List<SocketEntry> sockets = MagpieClient.instance.mySockets;
-      _sendSignaling(VompContent.update(meeting,
+      _sendSignaling(sharedMessageExtensions.voiceCallFactory.update(meeting,
         bridges: _packBridges(bridges),
         sockets: _packSockets(sockets)));
     };
@@ -1185,7 +1161,7 @@ class CallController extends ChangeNotifier
     _peer = null;
     _replyTo = null;
     _meeting = null;
-    _recorder = null;
+    _msn = null;
     _meetingKey = null;
     _localId = 0;
     _talkSince = null;
