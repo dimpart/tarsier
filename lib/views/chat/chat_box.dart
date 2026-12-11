@@ -311,6 +311,16 @@ class _HistoryAdapter with SectionAdapterMixin, Logging {
     InstantMessage iMsg = _dataSource.getItem(indexPath.item);
     ID sender = iMsg.sender;
     Content content = iMsg.content;
+    // call records are attributed to the founder (the dial's sender,
+    // protocol.md §3.5): the bubble, avatar and name follow the founder,
+    // while the record text follows the act's actor (the record's
+    // envelope sender)
+    if (content is CallCommand) {
+      ID? founder = content.founder;
+      if (founder != null) {
+        sender = founder;
+      }
+    }
     Widget? timeLabel = _getTimeLabel(context, iMsg, indexPath);
     String? commandText = _getCommandText(content, sender, indexPath);
     Widget? commandLabel;

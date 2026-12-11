@@ -92,9 +92,10 @@ abstract class ContentViewUtils {
     );
   }
 
-  static Widget getCallRecordView(CallCommand content, ID sender, {
+  static Widget getCallRecordView(CallCommand content, Envelope envelope, {
     required GestureLongPressCallback? onLongPress,
   }) {
+    ID sender = envelope.sender;
     bool mine = sender == currentUser?.identifier;
     String text = DefaultMessageBuilder().getCallRecordText(content, sender, mine: mine);
     Color color = getTextColor(sender);

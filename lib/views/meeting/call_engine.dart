@@ -120,11 +120,15 @@ class CallEngine with Logging implements MagpieClientDelegate {
         await android.setBluetoothScoOn(callActive);
       } else if (Platform.isIOS) {
         final session = await AudioSession.instance;
-        await session.configure(AudioSessionConfiguration(
+        await session.configure(const AudioSessionConfiguration(
           avAudioSessionCategory: AVAudioSessionCategory.playAndRecord,
+          // allowBluetooth keeps the SCO headset working; do NOT set
+          // defaultToSpeaker here - it makes the loudspeaker the default
+          // route, so the earpiece becomes unreachable and the speaker
+          // switch in the controller looks dead. The loudspeaker override
+          // is owned by CallController._applyAudioRoute
           avAudioSessionCategoryOptions:
-              AVAudioSessionCategoryOptions.allowBluetooth |
-                  AVAudioSessionCategoryOptions.defaultToSpeaker,
+              AVAudioSessionCategoryOptions.allowBluetooth,
           // the voice-chat profile: engages the system echo cancellation
           avAudioSessionMode: AVAudioSessionMode.voiceChat,
         ));

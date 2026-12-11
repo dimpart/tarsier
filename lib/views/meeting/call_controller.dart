@@ -99,6 +99,12 @@ class CallController extends ChangeNotifier
   /// chat box keeps only the latest record visible (one call, one record).
   int? _msn;
 
+  /// Meeting members (founder first, snapshotted from the dial's
+  /// 'members'): every signaling of this meeting carries them
+  /// (protocol.md §3.5), and the record is attributed to the founder
+  /// (members[0]) at render time.
+  List<ID>? _members;
+
   /// the dressed sender of the inbound dial ('name@address/terminal'):
   /// the accept signaling is addressed back to this device, so only the
   /// answering caller device enters the start flow (protocol.md §3.6.4)
@@ -171,7 +177,10 @@ class CallController extends ChangeNotifier
         final av = AVAudioSession();
         await av.setCategory(
           AVAudioSessionCategory.playAndRecord,
-          AVAudioSessionCategoryOptions.none,
+          // keep the SCO headset working; the loudspeaker is engaged via
+          // the port override below, so no defaultToSpeaker here (it
+          // would make the earpiece unreachable)
+          AVAudioSessionCategoryOptions.allowBluetooth,
           AVAudioSessionMode.voiceChat,
         );
         await av.overrideOutputAudioPort(_speakerOn
@@ -201,20 +210,36 @@ class CallController extends ChangeNotifier
             // connected (the mic follows the same route), the earpiece
             // otherwise
             AndroidAudioDeviceInfo? headset;
+            AndroidAudioDeviceInfo? earpiece;
             for (final device in devices) {
               if (device.type == AndroidAudioDeviceType.bluetoothSco) {
                 headset = device;
                 break;
               }
+              if (device.type == AndroidAudioDeviceType.builtInEarpiece) {
+                earpiece = device;
+              }
             }
-            if (headset == null) {
-              await manager.clearCommunicationDevice();
-            } else {
+            if (headset != null) {
               await manager.setCommunicationDevice(headset);
+            } else if (earpiece != null) {
+              // Huawei/EMUI: clearCommunicationDevice() often leaves the
+              // audio on the loudspeaker instead of falling back to the
+              // earpiece - select the earpiece explicitly
+              await manager.setCommunicationDevice(earpiece);
+            } else {
+              await manager.clearCommunicationDevice();
             }
           }
         } catch (error) {
           await manager.setSpeakerphoneOn(_speakerOn);
+          if (!_speakerOn) {
+            // Huawei/EMUI (legacy toggle): turning the speakerphone off
+            // alone does not restore the earpiece - force the router to
+            // re-evaluate the communication route
+            await manager.setMode(AndroidAudioHardwareMode.normal);
+            await manager.setMode(AndroidAudioHardwareMode.inCommunication);
+          }
         }
         // read back: the system may reject/override the speakerphone state
         final on = await manager.isSpeakerphoneOn();
@@ -294,14 +319,14 @@ class CallController extends ChangeNotifier
       logWarning('no ready bridge before dialing: $peer');
     }
     // send act='dial' with members, port info and proposed media
-    VoiceCallCommandFactory callFactory = sharedMessageExtensions.voiceCallFactory;
-    VoiceCallCommand dial = callFactory.dial(meeting,
-      members: [me.identifier, peer],
+    List<ID> members = [me.identifier, peer];
+    final dial = sharedMessageExtensions.voiceCallFactory.dial(meeting, members,
       bridges: _packBridges(myBridges),
       sockets: _packSockets(mySockets),
       media: media);
     _msn = dial.sn; // the following signaling overrides 'sn' with it
-    unawaited(shared.emitter.sendContent(dial, receiver: peer));
+    _members = members;
+    unawaited(_sendSignaling(dial, receiver: peer));
   }
 
   /// State 2: got an invitation from the peer, waiting for answering.
@@ -362,7 +387,7 @@ class CallController extends ChangeNotifier
     // accept sync (stand-down)
     ID? receiver = _replyTo ?? peer;
     if (receiver != null) {
-      await _sendSignaling(sharedMessageExtensions.voiceCallFactory.accept(meeting,
+      await _sendSignaling(sharedMessageExtensions.voiceCallFactory.accept(meeting, _members!,
         bridges: _packBridges(myBridges),
         sockets: _packSockets(mySockets),
         media: media), receiver: receiver);
@@ -384,7 +409,7 @@ class CallController extends ChangeNotifier
     }
     if (_state == CallState.inviting) {
       // still ringing: abort with act='cancel'
-      await _sendSignaling(sharedMessageExtensions.voiceCallFactory.cancel(meeting));
+      await _sendSignaling(sharedMessageExtensions.voiceCallFactory.cancel(meeting, _members!));
       _machine.requestHangup();
       return;
     }
@@ -393,8 +418,7 @@ class CallController extends ChangeNotifier
     // waiting, anything else would leave it talking to thin air
     double seconds = _talkSince == null
         ? 0 : DateTime.now().difference(_talkSince!).inMilliseconds / 1000;
-    await _sendSignaling(sharedMessageExtensions.voiceCallFactory.bye(meeting,
-        duration: seconds));
+    await _sendSignaling(sharedMessageExtensions.voiceCallFactory.bye(meeting, _members!, duration: seconds));
     _machine.requestHangup();
   }
 
@@ -410,7 +434,7 @@ class CallController extends ChangeNotifier
       return;
     }
     // send act='reject' to decline the invitation
-    await _sendSignaling(sharedMessageExtensions.voiceCallFactory.reject(meeting));
+    await _sendSignaling(sharedMessageExtensions.voiceCallFactory.reject(meeting, _members!));
     _machine.requestHangup();
   }
 
@@ -428,8 +452,7 @@ class CallController extends ChangeNotifier
     // send act='bye' with the sender-measured talk seconds
     double seconds = _talkSince == null
         ? 0 : DateTime.now().difference(_talkSince!).inMilliseconds / 1000;
-    await _sendSignaling(sharedMessageExtensions.voiceCallFactory.bye(meeting,
-        duration: seconds));
+    await _sendSignaling(sharedMessageExtensions.voiceCallFactory.bye(meeting, _members!, duration: seconds));
     _machine.requestHangup();
   }
 
@@ -539,6 +562,10 @@ class CallController extends ChangeNotifier
         _busyArrived(sender, vomp);
         break;
 
+      case CallCommand.ACT_STRANGER:
+        _strangerArrived(sender, vomp);
+        break;
+
       case CallCommand.ACT_DROPPED:
         await _droppedArrived(sender, vomp);
         break;
@@ -581,6 +608,7 @@ class CallController extends ChangeNotifier
         return;
       case CallCommand.ACT_REJECT:
       case CallCommand.ACT_BUSY:
+      case CallCommand.ACT_STRANGER:
       case CallCommand.ACT_CANCEL:
       case CallCommand.ACT_BYE:
       case CallCommand.ACT_DROPPED:
@@ -609,10 +637,9 @@ class CallController extends ChangeNotifier
         // non-friend record instead of a manual reject; the reply
         // carries the dial's 'sn', so it updates the caller's record
         // message instead of adding a new one
-        VoiceCallCommand content =
-            sharedMessageExtensions.voiceCallFactory.stranger(meeting);
-        content['sn'] = vomp.sn;
-        await shared.emitter.sendContent(content, receiver: sender);
+        final content = sharedMessageExtensions.voiceCallFactory
+            .stranger(meeting, vomp.members);
+        await _sendSignaling(content, receiver: sender, sn: vomp.sn);
       }
       return;
     }
@@ -630,10 +657,9 @@ class CallController extends ChangeNotifier
         // the record belongs to that dialer - it's their call; the reply
         // carries the dial's 'sn', so it updates the dialer's record
         // message instead of adding a new one
-        VoiceCallCommand content =
-            sharedMessageExtensions.voiceCallFactory.busy(meeting);
-        content['sn'] = vomp.sn;
-        await shared.emitter.sendContent(content, receiver: sender);
+        final content = sharedMessageExtensions.voiceCallFactory
+            .busy(meeting, vomp.members);
+        await _sendSignaling(content, receiver: sender, sn: vomp.sn);
       }
       return;
     }
@@ -655,6 +681,9 @@ class CallController extends ChangeNotifier
     // the incoming window
     _dialBridges = _parseBridges(vomp.magpieBridges);
     _dialSockets = _parseSockets(vomp.magpieSockets);
+    // snapshot the meeting's members (founder first): every signaling of
+    // this meeting carries them (protocol.md §3.5)
+    _members = vomp.members;
     // resume right away: the recovery (re-dial / socket rebind) overlaps
     // with the ringing time, so the bridges are ready when the user
     // answers - not after
@@ -686,7 +715,7 @@ class CallController extends ChangeNotifier
       // cannot proceed: end locally and unblock the caller, or both
       // sides hang (the caller in 'inviting', myself in 'connecting')
       logError('failed to get current user');
-      await _sendSignaling(sharedMessageExtensions.voiceCallFactory.cancel(meeting));
+      await _sendSignaling(sharedMessageExtensions.voiceCallFactory.cancel(meeting, _members!));
       _machine.requestHangup();
       return;
     }
@@ -705,7 +734,7 @@ class CallController extends ChangeNotifier
       '2': sender.toString(),
     };
     _machine.requestAccept();
-    await _sendSignaling(sharedMessageExtensions.voiceCallFactory.start(meeting,
+    await _sendSignaling(sharedMessageExtensions.voiceCallFactory.start(meeting, _members!,
       participants: participants,
       meetingKey: TransportableData.create(_meetingKey!),
       media: media));
@@ -819,26 +848,63 @@ class CallController extends ChangeNotifier
     _machine.peerByeArrived();
   }
 
+  /// 'stranger': I dialed a non-friend - the peer declines automatically.
+  void _strangerArrived(ID sender, CallCommand vomp) {
+    if (_state != CallState.inviting || !sender.isSameAs(_peer)) {
+      assert(false, 'unexpected stranger: state = $_state, sender = $sender');
+      return;
+    }
+    _machine.peerByeArrived();
+  }
+
   /// Send the signaling to the current peer.
   /// [receiver] - override the default (bare) peer: the accept goes to
   /// the dialing device's terminal (targeted reply-to, §3.6.4).
-  Future<void> _sendSignaling(VoiceCallCommand? content, {ID? receiver}) async {
+  /// [sn] - override the meeting 'sn': the stranger/busy replies to a
+  /// foreign dial carry that dial's 'sn' to update the caller's record;
+  /// by default the meeting 'sn' (the dial's) is stamped onto all
+  /// signaling but the 'update' (a transport refresh, it keeps its own).
+  ///
+  /// The routing params ('app'/'mod'/'act') are copied onto the envelope
+  /// in plaintext (the packer exposes the 'type' the same way) - the
+  /// station cannot decrypt the content, it needs these to recognize a
+  /// VoMP signaling: an offline notice like '{A} is calling ...' is
+  /// pushed for the 'dial' act only, the other acts must not be pushed
+  /// as regular messages.
+  Future<void> _sendSignaling(VoiceCallCommand? content, {ID? receiver, int? sn}) async {
     ID? peer = receiver ?? _peer;
     if (content == null || peer == null) {
       logError('failed to send signaling: $content, peer: $peer');
       return;
     }
     // all signaling of this meeting share the dial's sn, so DIMP updates
-    // the same message and the chat box shows only the latest record -
-    // except the 'update' (a transport refresh, it keeps its own 'sn')
-    if (content.action != CallCommand.ACT_UPDATE) {
+    // the same message and the chat box shows only the latest record
+    if (sn != null) {
+      content['sn'] = sn;
+    } else if (content.action != CallCommand.ACT_UPDATE) {
       int? msn = _msn;
       if (msn != null) {
         content['sn'] = msn;
       }
     }
     GlobalVariable shared = GlobalVariable();
-    await shared.emitter.sendContent(content, receiver: peer);
+    User? me = await shared.facebook.currentUser;
+    if (me == null) {
+      logError('failed to get current user');
+      return;
+    }
+    // pack message
+    Envelope envelope = Envelope.create(sender: me.identifier, receiver: peer);
+    InstantMessage iMsg = InstantMessage.create(envelope, content);
+    // expose the routing params to the station
+    iMsg['app'] = content.application;
+    iMsg['mod'] = content.module;
+    iMsg['act'] = content.action;
+    // send message
+    ReliableMessage? rMsg = await shared.emitter.sendInstantMessage(iMsg);
+    if (rMsg == null) {
+      logWarning('not send yet (act=${content.action}): $peer');
+    }
   }
 
   /// Bridge sessions die while the app is backgrounded (no traffic, the
@@ -1044,8 +1110,7 @@ class CallController extends ChangeNotifier
       if (reason == CallEndReason.connectLost && _meeting != null) {
         double talkSeconds = _talkSince == null
             ? 0 : DateTime.now().difference(_talkSince!).inMilliseconds / 1000;
-        unawaited(_sendSignaling(sharedMessageExtensions.voiceCallFactory.dropped(_meeting!,
-            duration: talkSeconds)));
+        unawaited(_sendSignaling(sharedMessageExtensions.voiceCallFactory.dropped(_meeting!, _members!, duration: talkSeconds)));
       }
       if (reason == CallEndReason.connectFailed) {
         // diagnostic: the candidate paths at the deadline
@@ -1110,7 +1175,7 @@ class CallController extends ChangeNotifier
       // push my fresh port info to the peer (signaling.md section 8)
       List<BridgeEntry> bridges = MagpieClient.instance.myBridges;
       List<SocketEntry> sockets = MagpieClient.instance.mySockets;
-      _sendSignaling(sharedMessageExtensions.voiceCallFactory.update(meeting,
+      _sendSignaling(sharedMessageExtensions.voiceCallFactory.update(meeting, _members!,
         bridges: _packBridges(bridges),
         sockets: _packSockets(sockets)));
     };
@@ -1162,6 +1227,7 @@ class CallController extends ChangeNotifier
     _replyTo = null;
     _meeting = null;
     _msn = null;
+    _members = null;
     _meetingKey = null;
     _localId = 0;
     _talkSince = null;

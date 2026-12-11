@@ -15,7 +15,8 @@
     "desc": "This section is for storing passphrases for uploading file.",
 
     "secrets": [
-      "12345678",
+      "1234567890ABCDEF",
+
       "231028C0FE",
       "250110C0FFEE",
 

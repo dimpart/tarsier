@@ -193,7 +193,7 @@ abstract class ContentViewHelper {
       deleteMessage,
     );
     // OK
-    return ContentViewUtils.getCallRecordView(content, envelope.sender,
+    return ContentViewUtils.getCallRecordView(content, envelope,
       onLongPress: actionSheet,
     );
   }

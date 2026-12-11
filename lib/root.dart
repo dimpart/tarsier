@@ -65,13 +65,13 @@ class _MainPageState extends State<_MainPage> with WidgetsBindingObserver, Loggi
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    logInfo('didChangeAppLifecycleState: state=$state');
+    logInfo('[magpie] didChangeAppLifecycleState: state=$state');
     GlobalVariable shared = GlobalVariable();
     shared.terminal.onAppLifecycleStateChanged(state);
     if (state == AppLifecycleState.resumed) {
       // the bridge sessions / NAT mappings likely died while backgrounded
-      // (the 10s tick is frozen with the timers): re-handshake right away
-      // instead of waiting for the next tick
+      // (the tick is frozen with the timers): resume() checks whether
+      // every bridge went silent and rebinds the socket if so
       MagpieClient.instance.resume();
     }
   }
