@@ -147,6 +147,11 @@ class CallEngine with Logging implements MagpieClientDelegate {
     // route the call audio to the Bluetooth headset (if any) before the
     // audio pipeline opens
     await _configureAudioSession(true);
+    // keep the process foreground while the call is running: Android
+    // silently cuts the mic access once the app goes background
+    if (Platform.isAndroid) {
+      await ChannelManager().audioChannel.startCallService();
+    }
     // observe the data plane before the audio pipeline is up: the first
     // probe PONG may arrive earlier than the mic permission resolves,
     // and the 'pipelines ready' transition is one-shot
@@ -201,6 +206,10 @@ class CallEngine with Logging implements MagpieClientDelegate {
     _codec = null;
     // release the audio session back to the default routing
     await _configureAudioSession(false);
+    // the call is over: drop the foreground service (Android)
+    if (Platform.isAndroid) {
+      await ChannelManager().audioChannel.stopCallService();
+    }
     _running = false;
   }
 

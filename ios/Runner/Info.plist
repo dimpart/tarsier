@@ -53,6 +53,9 @@
 	<true/>
 	<key>UIBackgroundModes</key>
 	<array>
+		<!-- keep the audio session (mic capture) alive while the app is
+		     backgrounded / the screen is locked during a voice call -->
+		<string>audio</string>
 		<string>remote-notification</string>
 	</array>
 	<key>UILaunchStoryboardName</key>

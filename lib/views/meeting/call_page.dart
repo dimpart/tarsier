@@ -172,8 +172,8 @@ class _CallPageState extends State<CallPage> {
         return _label(span);
       case CallState.inviting:
       case CallState.waiting:
-        // my own bridge registrations: shown only while some of them
-        // are still handshaking, to explain a stuck 'Calling...'/'Ring'
+        // my own bridge registrations: visible during the whole
+        // dialing/ringing phase, not only while handshaking
         text = _bridgeStatusText;
         break;
       case CallState.connecting:
@@ -223,13 +223,13 @@ class _CallPageState extends State<CallPage> {
   }
 
   /// My own bridge servers (connected at app startup, call-independent)
-  /// while waiting for the peer: one line per configured endpoint with
-  /// its live link state. Hidden when every bridge is ready (or none is
-  /// configured) to keep the waiting screen clean; polled every second,
-  /// so a handshake coming back shows up here.
+  /// during the calling phase: one line per configured endpoint with
+  /// its live link state ('✓' ready / '⋯' handshaking). Empty only when
+  /// no bridge is configured; polled every second, so a handshake
+  /// coming back shows up here.
   String get _bridgeStatusText {
     final list = MagpieClient.instance.myBridgeStatus();
-    if (list.isEmpty || !list.any((s) => !s.ready)) {
+    if (list.isEmpty) {
       return '';
     }
     final lines = <String>[];

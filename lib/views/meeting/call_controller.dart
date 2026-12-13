@@ -756,6 +756,13 @@ class CallController extends ChangeNotifier
       _machine.requestStandDown();
       return;
     }
+    // probe the data plane right away: the internal tick (10 s) may
+    // be too late for the CONNECTING deadline; resume() also re-dials
+    // the stale bridges (or rebinds the socket when all went silent).
+    // NOTE: run it BEFORE updatePipelines below - a rebind here wipes
+    // the manager's state (close() clears the peers), so pipelines
+    // registered first would be lost
+    MagpieClient.instance.resume();
     // the caller's port info arrived with the dial: build the peer
     // pipelines now (start-driven establishment, protocol.md §3.4)
     MagpieClient.instance.updatePipelines(sender.withoutTerminal(),
@@ -780,10 +787,6 @@ class CallController extends ChangeNotifier
       // the confirmed media comes with the 'start' command too
       _confirmedMedia = vomp.media ?? _confirmedMedia;
       _startEngine();
-      // probe the data plane right away: the internal tick (10 s) may
-      // be too late for the CONNECTING deadline; resume() also re-dials
-      // the stale bridges (or rebinds the socket when all went silent)
-      MagpieClient.instance.resume();
     }
   }
 

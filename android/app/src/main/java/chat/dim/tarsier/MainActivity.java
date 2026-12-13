@@ -37,6 +37,9 @@ public class MainActivity extends FlutterActivity {
         // init audio recorder/player
         manager.audioChannel.initAudioPlayer(MainActivity.this);
         manager.audioChannel.initAudioRecorder(MainActivity.this);
+        // init the voice-call foreground service (keeps the mic alive
+        // while the app is backgrounded / the screen is locked)
+        manager.audioChannel.initCallService(MainActivity.this);
     }
 
     private static void prepareDirectories(Context context) {
