@@ -126,9 +126,12 @@ class _CallPageState extends State<CallPage> {
 
   /// Path display while talking, one line per direction (the two ends
   /// rank their pipes independently, so they may differ), with the
-  /// 'Encrypted' badge highlighted:
-  ///   '↓ Direct · Encrypted · Bandwidth usage 12.5 KB/s'  - incoming
-  ///   '↑ Direct · Encrypted · Bandwidth usage 11.2 KB/s'  - my send path
+  /// 'Encrypted' badge highlighted. A positive loss replaces the
+  /// 'Bandwidth usage' label with the bare speed and a loss tail:
+  ///   '↓ Direct · Encrypted · 12.5 KB/s · 2% lost'
+  ///   '↓ Direct · Encrypted · Bandwidth usage 12.5 KB/s'   (no loss)
+  /// The uplink loss is the peer's own report (what I sent reached it
+  /// with this loss); null = nothing received yet.
   /// Polled every second, so a mid-call path change shows up here.
   TextSpan? get _connectionSpan {
     ID? peer = _controller.peer;
@@ -140,21 +143,31 @@ class _CallPageState extends State<CallPage> {
     if (outbound == null && inbound == null) {
       return null;
     }
-    TextSpan line(String arrow, bool direct, String speed) => TextSpan(children: [
-      TextSpan(text: '$arrow${direct ? 'Direct'.tr : 'Bridged'.tr}'),
-      const TextSpan(text: ' · '),
-      TextSpan(text: 'Encrypted'.tr, style: const TextStyle(color: _kEncryptedColor)),
-      if (speed.isNotEmpty) TextSpan(text: ' · ${'Bandwidth usage'.tr} $speed'),
-    ]);
+    TextSpan line(String arrow, bool direct, String speed, double? loss) {
+      final percent = loss == null ? 0 : (loss * 100).round();
+      final hasLoss = percent > 0;
+      return TextSpan(children: [
+        TextSpan(text: '$arrow${direct ? 'Direct'.tr : 'Bridged'.tr}'),
+        const TextSpan(text: ' · '),
+        TextSpan(text: 'Encrypted'.tr, style: const TextStyle(color: _kEncryptedColor)),
+        if (hasLoss) ...[
+          if (speed.isNotEmpty) TextSpan(text: ' · $speed'),
+          TextSpan(text: ' \u00b7 $percent${'% lost'.tr}'),
+        ] else if (speed.isNotEmpty)
+          TextSpan(text: ' · ${'Bandwidth usage'.tr} $speed'),
+      ]);
+    }
     final lines = <InlineSpan>[];
     if (inbound != null) {
-      lines.add(line('↓ ', inbound, _downSpeed));
+      // the loss meter watches the downlink: what I receive from the peer
+      lines.add(line('↓ ', inbound, _downSpeed, _controller.lossRate));
     }
     if (outbound != null) {
       if (lines.isNotEmpty) {
         lines.add(const TextSpan(text: '\n'));
       }
-      lines.add(line('↑ ', outbound, _upSpeed));
+      // the uplink loss is the peer's own report
+      lines.add(line('↑ ', outbound, _upSpeed, _controller.uplinkLoss));
     }
     return TextSpan(children: lines);
   }
@@ -282,21 +295,31 @@ class _CallPageState extends State<CallPage> {
             ),
           ),
           child: SafeArea(
-            child: Column(children: [
-              _connectionLabel(),
-              const Spacer(),
-              _avatar(),
-              const SizedBox(height: 24),
-              _title(),
-              const SizedBox(height: 12),
-              Text(_statusText,
-                style: const TextStyle(
-                  fontSize: 15,
-                  color: CupertinoColors.white,
+            child: Stack(children: [
+              Column(children: [
+                const Spacer(),
+                _avatar(),
+                const SizedBox(height: 24),
+                _title(),
+                const SizedBox(height: 12),
+                Text(_statusText,
+                  style: const TextStyle(
+                    fontSize: 15,
+                    color: CupertinoColors.white,
+                  ),
                 ),
+                const Spacer(),
+                _tray(),
+              ]),
+              // the label floats above the call layout: it must never
+              // push the avatar/title around - when the status grows
+              // (candidates, losses, ...) it overlays them instead
+              Positioned(
+                left: 0,
+                top: 0,
+                right: 0,
+                child: IgnorePointer(child: _connectionLabel()),
               ),
-              const Spacer(),
-              _tray(),
             ]),
           ),
         ),
@@ -370,8 +393,8 @@ class _CallPageState extends State<CallPage> {
         buttons = Row(mainAxisAlignment: MainAxisAlignment.spaceEvenly, children: [
           _circleAction(
             icon: _controller.muted ? Icons.mic_off : Icons.mic,
-            background: _controller.muted ? _kToggledColor : _kNormalActionColor,
-            iconColor: _controller.muted ? _kCriticalColor : CupertinoColors.white,
+            background: _controller.muted ? _kNormalActionColor : _kToggledColor,
+            iconColor: _controller.muted ? CupertinoColors.white : CupertinoColors.black,
             title: 'Mute'.tr,
             onTap: () => _controller.setMuted(!_controller.muted),
           ),
@@ -384,7 +407,7 @@ class _CallPageState extends State<CallPage> {
           _circleAction(
             icon: _controller.speakerOn ? Icons.volume_up : Icons.volume_off,
             background: _controller.speakerOn ? _kToggledColor : _kNormalActionColor,
-            iconColor: _controller.speakerOn ? _kNormalColor : CupertinoColors.white,
+            iconColor: _controller.speakerOn ? CupertinoColors.black : CupertinoColors.white,
             title: 'Speaker'.tr,
             onTap: () => _controller.setSpeakerOn(!_controller.speakerOn),
           ),

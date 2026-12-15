@@ -140,6 +140,13 @@ class CallController extends ChangeNotifier
 
   CallEngine? _engine;
 
+  /// Recent downlink loss rate in [0..1] from the running engine, if any
+  double get lossRate => _engine?.lossRate ?? 0;
+
+  /// Uplink loss rate in [0..1] as the peer reports it; null = no report
+  /// received yet
+  double? get uplinkLoss => _engine?.uplinkLoss;
+
   /// my own mute switch: survives engine restarts, applied to the next
   /// engine as soon as it starts
   bool _muted = false;

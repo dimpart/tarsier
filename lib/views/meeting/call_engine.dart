@@ -53,6 +53,29 @@ class CallEngine with Logging implements MagpieClientDelegate {
   /// refreshes the state machine's silence clock here
   void Function()? onTraffic;
 
+  /// Recent downlink loss rate in [0..1]: the codec's waiting room
+  /// accounts every in-order arrival and every gap it gives up; 0 while
+  /// no engine/codec is mounted.
+  double get lossRate => _codec?.lossRate ?? 0;
+
+  // loss report over the 'JSON' command: each side reports its downlink
+  // loss to the peer once a second, so the peer can read its own uplink
+  // quality as seen from the other end (fire-and-forget, unauthenticated
+  // plaintext - treat the content as a hint, never as a command).
+  // Content family follows the call signaling (protocol/call.dart):
+  // app + mod + act.
+  static const _appTelecon = 'chat.dim.telecon';
+  static const _modVomp = 'vomp';
+  static const _actLoss = 'loss';
+  static const _reportInterval = Duration(seconds: 1);
+  Timer? _reportTimer;
+
+  /// Uplink loss rate in [0..1] as the peer reports it (the peer's
+  /// downlink over the last 100 counters); null = no report received
+  /// yet. 1% resolution - the meter's ring has exactly 100 slots.
+  double? get uplinkLoss => _uplinkLoss;
+  double? _uplinkLoss;
+
   /// UI switch: muted drops the outbound media frames to 1Hz keepalives
   /// (the peer's watchdog must stay fed while I am muted).
   void setMuted(bool muted) {
@@ -183,6 +206,9 @@ class CallEngine with Logging implements MagpieClientDelegate {
     // RX-only / with a silently dead mic) are the heartbeat, the
     // controller's machine polls it
     _updateKeepalive();
+    // report my downlink loss to the peer once a second: there it reads
+    // as the uplink quality
+    _reportTimer = Timer.periodic(_reportInterval, (_) => _sendLossReport());
     // the manager's 'pipelines ready' notification is edge-triggered: it
     // may have fired while the signaling was still in flight (the callee
     // starts its engine after the data plane came up) - re-check now
@@ -198,6 +224,8 @@ class CallEngine with Logging implements MagpieClientDelegate {
     }
     _keepalive?.cancel();
     _keepalive = null;
+    _reportTimer?.cancel();
+    _reportTimer = null;
     await _mic?.stop();
     _mic = null;
     await _speaker?.stop();
@@ -326,6 +354,10 @@ class CallEngine with Logging implements MagpieClientDelegate {
     // feed the controller's state machine: media frames, keepalives and
     // signaling all count as liveness
     onTraffic?.call();
+    if (packet.command == MagpieClient.commandJSON) {
+      _onJsonInfo(packet);
+      return;
+    }
     if (packet.command != MagpieClient.commandVoMP) {
       return; // plain DATA: not a media frame
     }
@@ -339,6 +371,35 @@ class CallEngine with Logging implements MagpieClientDelegate {
       frame = codec.dequeueFrame();
     }
     _logDownFrame(packet.payload);
+  }
+
+  /// Report my downlink loss to the peer (its uplink): the rate rides
+  /// the 'JSON' command as a plain integer percent (the meter's ring
+  /// has 100 slots, so nothing is lost by the rounding).
+  void _sendLossReport() {
+    final rate = (lossRate * 100).round();
+    MagpieClient.instance.sendJson({
+      'app': _appTelecon,
+      'mod': _modVomp,
+      'act': _actLoss,
+      'rate': rate,
+    }, receiver: peer);
+  }
+
+  /// App-level JSON info from the peer: untrusted plaintext - validate
+  /// every field, never throw.
+  void _onJsonInfo(Packet packet) {
+    final text = UTF8.decode(packet.payload);
+    final info = text == null ? null : JSONMap.decode(text);
+    if (info == null) {
+      return; // malformed: drop silently
+    }
+    if (info['app'] == _appTelecon && info['mod'] == _modVomp && info['act'] == _actLoss) {
+      final rate = info['rate'];
+      if (rate is num && rate >= 0 && rate <= 100) {
+        _uplinkLoss = rate / 100;
+      }
+    }
   }
 
   @override
