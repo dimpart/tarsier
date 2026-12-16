@@ -160,6 +160,20 @@ class CallController extends ChangeNotifier
     notifyListeners();
   }
 
+  /// my own DUO switch: survives engine restarts, applied to the next
+  /// engine as soon as it starts
+  bool _duplicate = false;
+  bool get duplicate => _duplicate;
+
+  /// UI switch: send every media packet twice (the peer's waiting room
+  /// dedupes the copies - double uplink bandwidth for a squared arrival
+  /// rate)
+  void setDuplicate(bool on) {
+    _duplicate = on;
+    _engine?.setDuplicate(on);
+    notifyListeners();
+  }
+
   /// loudspeaker vs earpiece (device routing)
   bool _speakerOn = false;
   bool get speakerOn => _speakerOn;
@@ -1202,6 +1216,7 @@ class CallController extends ChangeNotifier
     _machine.lastReceived = DateTime.now();
     // re-apply the mute switch (the engine is rebuilt on reconnects)
     engine.setMuted(_muted);
+    engine.setDuplicate(_duplicate);
     // route the call audio (voice-chat profile + the speaker switch)
     await _applyAudioRoute();
   }
@@ -1247,6 +1262,7 @@ class CallController extends ChangeNotifier
     _dialSockets = const [];
     _muted = false;
     _speakerOn = false;
+    _duplicate = false;
   }
 
 }

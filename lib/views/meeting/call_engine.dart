@@ -80,7 +80,25 @@ class CallEngine with Logging implements MagpieClientDelegate {
   /// (the peer's watchdog must stay fed while I am muted).
   void setMuted(bool muted) {
     _muted = muted;
+    if (muted) {
+      _heldCopy = null; // a stale held copy would arrive 'replayed'
+    }
     _updateKeepalive();
+  }
+
+  bool _duplicate = false;
+
+  /// the previous frame's DUO copy, held for one frame period: it leaves
+  /// right before the next fresh frame, so the two copies of one packet
+  /// are 20ms apart (temporal diversity against burst loss) and the wire
+  /// stays in strict counter order - the waiting room never reorders
+  Uint8List? _heldCopy;
+
+  /// UI switch: send every media frame twice - the peer's waiting room
+  /// dedupes the copies (same counter), so this trades uplink bandwidth
+  /// for a squared arrival rate.
+  void setDuplicate(bool on) {
+    _duplicate = on;
   }
 
   // [opus] log rate limiting: the first frame logs immediately, then one
@@ -262,6 +280,16 @@ class CallEngine with Logging implements MagpieClientDelegate {
       logWarning('failed to encode voice frame');
       return;
     }
+    // DUO delay line: flush the previous frame's copy, then send the
+    // fresh frame - the two copies of one packet end up 20ms apart
+    // (temporal diversity: a burst event is unlikely to swallow both),
+    // and the wire stays in strict counter order
+    final held = _heldCopy;
+    if (held != null) {
+      MagpieClient.instance.sendFrame(held, receiver: peer);
+    }
+    _heldCopy = _duplicate ? payload : null;
+
     _logUpFrame(payload, codec);
     MagpieClient.instance.sendFrame(payload, receiver: peer);
   }

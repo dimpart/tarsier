@@ -169,7 +169,42 @@ class _CallPageState extends State<CallPage> {
       // the uplink loss is the peer's own report
       lines.add(line('↑ ', outbound, _upSpeed, _controller.uplinkLoss));
     }
+    // the DUO/SOLO mode switch trails the status lines
+    lines.add(const TextSpan(text: '\n'));
+    lines.add(WidgetSpan(
+      alignment: PlaceholderAlignment.middle,
+      child: _modeButton(),
+    ));
     return TextSpan(children: lines);
+  }
+
+  /// The DUO/SOLO switch: DUO sends every media packet twice (the peer's
+  /// waiting room dedupes the copies) - double uplink bandwidth for a
+  /// squared arrival rate. SOLO is the plain single-send mode.
+  Widget _modeButton() {
+    final duo = _controller.duplicate;
+    return GestureDetector(
+      onTap: () => _controller.setDuplicate(!duo),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(20),
+          color: duo
+              ? _kEncryptedColor.withValues(alpha: 0.25)
+              : CupertinoColors.white.withValues(alpha: 0.08),
+          border: Border.all(color: CupertinoColors.white.withValues(alpha: duo ? 0.6 : 0.25)),
+        ),
+        child: Text(
+          duo ? 'DUO' : 'SOLO',
+          style: TextStyle(
+            fontSize: 11,
+            fontWeight: FontWeight.w600,
+            letterSpacing: 0.5,
+            color: duo ? _kEncryptedColor : CupertinoColors.white.withValues(alpha: 0.55),
+          ),
+        ),
+      ),
+    );
   }
 
   /// Fixed-height slot at the top of the window: keeps the layout
@@ -313,12 +348,13 @@ class _CallPageState extends State<CallPage> {
               ]),
               // the label floats above the call layout: it must never
               // push the avatar/title around - when the status grows
-              // (candidates, losses, ...) it overlays them instead
+              // (candidates, losses, ...) it overlays them instead; the
+              // DUO/SOLO switch inside stays tappable
               Positioned(
                 left: 0,
                 top: 0,
                 right: 0,
-                child: IgnorePointer(child: _connectionLabel()),
+                child: _connectionLabel(),
               ),
             ]),
           ),
