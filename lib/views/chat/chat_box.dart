@@ -212,7 +212,11 @@ class _ChatBoxState extends State<ChatBox> with Logging implements lnc.Observer 
       ),
       Container(
         color: Styles.colors.inputTrayBackgroundColor,
-        padding: const EdgeInsets.only(bottom: 16),
+        // pad the bottom inset so the tray stays above the system
+        // navigation bar, with its background extending behind it
+        padding: EdgeInsets.only(
+          bottom: 16 + MediaQuery.of(context).padding.bottom,
+        ),
         child: _inputTray(context),
       ),
     ],

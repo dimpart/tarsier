@@ -92,7 +92,12 @@ class _NetworkState extends State<NetworkSettingPage> with Logging implements ln
         ),
         Container(
           color: Styles.colors.inputTrayBackgroundColor,
-          padding: const EdgeInsets.all(16),
+          // pad the bottom inset so the tray stays above the system
+          // navigation bar, with its background extending behind it
+          padding: EdgeInsets.fromLTRB(
+            16, 16, 16,
+            16 + MediaQuery.of(context).padding.bottom,
+          ),
           child: _inputTray(context),
         ),
       ],

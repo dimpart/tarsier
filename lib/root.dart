@@ -95,16 +95,20 @@ class _MainPageState extends State<_MainPage> with WidgetsBindingObserver, Loggi
           SettingsPage(),
         ],
       ),
-      bottomNavigationBar: TabBar(
-        labelColor: Styles.colors.activeTabColor,
-        // unselectedLabelColor: Styles.colors.tabColor,
-        tabs: [
-          ChatHistoryPage.tab(),
-          ContactListPage.tab(),
-          ServiceListPage.tab(),
-          SettingsPage.tab(),
-        ],
-        onTap: (index) => AppSettings().setValue('tab_index', index),
+      bottomNavigationBar: SafeArea(
+        top: false,
+        // keep the tab bar above the system navigation bar
+        child: TabBar(
+          labelColor: Styles.colors.activeTabColor,
+          // unselectedLabelColor: Styles.colors.tabColor,
+          tabs: [
+            ChatHistoryPage.tab(),
+            ContactListPage.tab(),
+            ServiceListPage.tab(),
+            SettingsPage.tab(),
+          ],
+          onTap: (index) => AppSettings().setValue('tab_index', index),
+        ),
       ),
     ),
   );
