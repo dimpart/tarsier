@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import 'package:dim_flutter/dim_flutter.dart';
 
@@ -8,6 +9,10 @@ import 'views/register.dart';
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
+
+  // Draw behind the system bars: enforced on Android 15+ (API 35+),
+  // opt in explicitly so the insets are handled in Flutter (below)
+  await SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
 
   // Set log level
   Log.level = Log.RELEASE;

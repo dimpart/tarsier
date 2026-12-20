@@ -1,7 +1,7 @@
 import 'dart:async';
 
 import 'package:dim_flutter/dim_flutter.dart';
-import 'package:stargate/fsm.dart';
+import 'package:dim_flutter/fsm.dart';
 
 ///  Call states
 ///  ~~~~~~~~~~
@@ -24,7 +24,7 @@ import 'package:stargate/fsm.dart';
 ///  Every transient state carries an expiry transition as the last
 ///  resort, so the machine can never be stuck:
 ///    inviting/waiting -> ended (45s), connecting -> ended (10s),
-///    reconnecting -> ended (30s), ended -> idle (1s).
+///    reconnecting -> ended (36s), ended -> idle (1s).
 ///
 ///  The transitions are evaluated by polling conditions on every tick
 ///  (~100ms) instead of one-shot events: the conditions are backed by
@@ -51,7 +51,17 @@ class CallTimeouts {
   /// see MagpieClient's config overrides.
   static const Duration connecting = Duration(seconds: 32);
   static const Duration silent = Duration(seconds: 3);
-  static const Duration lost = Duration(seconds: 30);
+
+  /// The last re-dial round of the bridge revival ladder fires 31s after
+  /// the link went suspect (gates 7/7/14 stacked on the burst), and the
+  /// handshake plus the port-info push take about a second more - 36s is
+  /// the smallest window that still covers that round. Longer buys nothing:
+  /// a datagram arrives within a second once the path is back.
+  ///
+  /// Measured from the entry into 'reconnecting' (not from the last media
+  /// packet) and extended by every 'update' crossing either way, capped at
+  /// twice this value - see CallStateMachine.lostDeadline.
+  static const Duration lost = Duration(seconds: 36);
   static const Duration linger = Duration(seconds: 1);
 }
 
@@ -247,9 +257,11 @@ class CallStateBuilder {
     state.addTransition(CallTransition(CallStateOrder.ended, (ctx, now) {
       return ctx.peerBye;
     }));
-    // reconnecting -> ended: the peer is gone for good
+    // reconnecting -> ended: the peer is gone for good (see lostDeadline:
+    // an 'update' crossing either way buys another window for the media)
     state.addTransition(CallTransition(CallStateOrder.ended, (ctx, now) {
-      if (ctx.silence(now) >= CallTimeouts.lost) {
+      DateTime? deadline = ctx.lostDeadline;
+      if (deadline != null && !now.isBefore(deadline)) {
         ctx.endReason = CallEndReason.connectLost;
         return true;
       }
@@ -313,6 +325,11 @@ class CallStateMachine extends AutoMachine<CallStateMachine, CallTransition, Cal
   /// refreshed by the engine on every inbound packet from the peer;
   /// also (re-)armed when the engine starts
   DateTime? lastReceived;
+
+  /// the last 'update' signaling sent or received in this call: the peer's
+  /// port info moved, so the media path is being re-negotiated. It drives
+  /// the reconnect window only (see [lostDeadline]), never [silence].
+  DateTime? lastUpdate;
 
   /// whether the data plane pipelines to the peer are up
   bool dataPlaneReady = false;
@@ -401,6 +418,37 @@ class CallStateMachine extends AutoMachine<CallStateMachine, CallTransition, Cal
     return now.difference(last);
   }
 
+  /// Reconnect failure deadline, or null when the machine is not in
+  /// 'reconnecting':
+  ///
+  ///     max(entered reconnecting, lastUpdate) + lost
+  ///     capped at entered reconnecting + lost * 2
+  ///
+  /// The base gives the media path at least [CallTimeouts.lost] from the
+  /// moment the link went silent; an 'update' crossing either way (mine
+  /// pushed after the DIMP session recovered, or the peer's pushed after
+  /// its own) proves the signaling path is back and buys another window.
+  /// The cap keeps a re-dial loop that keeps re-pushing 'update' from
+  /// holding the window open forever.
+  DateTime? get lostDeadline {
+    CallFsmState? state = currentState;
+    if (state == null || state.index != CallStateOrder.reconnecting.index) {
+      return null;
+    }
+    DateTime? entered = state.enterTime;
+    if (entered == null) {
+      return null;
+    }
+    DateTime base = entered;
+    DateTime? update = lastUpdate;
+    if (update != null && update.isAfter(base)) {
+      base = update;
+    }
+    DateTime deadline = base.add(CallTimeouts.lost);
+    DateTime cap = entered.add(CallTimeouts.lost * 2);
+    return deadline.isAfter(cap) ? cap : deadline;
+  }
+
   /// reset the latched facts when the machine is back home
   void onStateEntered(CallFsmState state, DateTime now) {
     int index = state.index;
@@ -435,6 +483,7 @@ class CallStateMachine extends AutoMachine<CallStateMachine, CallTransition, Cal
       endReason = null;
       dataPlaneReady = false;
       lastReceived = null;
+      lastUpdate = null;
     }
   }
 

@@ -6,9 +6,9 @@ import 'dart:math';
 
 import 'package:audio_session/audio_session.dart';
 import 'package:flutter/material.dart';
-import 'package:stargate/fsm.dart';
 
 import 'package:dim_flutter/dim_flutter.dart';
+import 'package:dim_flutter/fsm.dart';
 import 'package:dim_flutter/lnc.dart' as lnc;
 
 import 'call_engine.dart';
@@ -53,6 +53,9 @@ class CallController extends ChangeNotifier
     var nc = lnc.NotificationCenter();
     nc.addObserver(this, NotificationNames.kMeetingDialClicked);
     nc.addObserver(this, NotificationNames.kVompCommandArrived);
+    // the DIMP session state: a port-info push dropped during an outage
+    // is rebuilt and sent again once the session is running
+    nc.addObserver(this, NotificationNames.kServerStateChanged);
     // the machine runs for the whole app lifetime: 'idle' is its home
     _machine.delegate = this;
     unawaited(_machine.start());
@@ -63,6 +66,7 @@ class CallController extends ChangeNotifier
     var nc = lnc.NotificationCenter();
     nc.removeObserver(this, NotificationNames.kVompCommandArrived);
     nc.removeObserver(this, NotificationNames.kMeetingDialClicked);
+    nc.removeObserver(this, NotificationNames.kServerStateChanged);
     super.dispose();
   }
 
@@ -127,6 +131,23 @@ class CallController extends ChangeNotifier
   /// sync latch against double taps on the call button: the dial flow
   /// awaits several times before the meeting is armed
   bool _dialing = false;
+
+  /// my port info could not be pushed: the VoMP signaling is a Command,
+  /// and the messenger DROPS commands (never queues them) while the DIMP
+  /// session is not ready - the update sent during an outage is lost. The
+  /// latch makes the controller rebuild it from the current snapshot and
+  /// send it again once the session reaches 'running'.
+  bool _portInfoPending = false;
+
+  /// Recovery watchdog: while the FSM sits in 'reconnecting' it prints a
+  /// status line (bid/address/frame counters) every [_recoverInterval] and
+  /// re-pushes my port info every third tick. The re-push is the point: the
+  /// 'update' is a Command, so the DIMP session DROPS it (never queues)
+  /// while it reconnects - and the peer cannot send me a single packet until
+  /// it knows my new bid. One lost signaling must not cost the whole call.
+  Timer? _recoverTimer;
+  int _recoverTicks = 0;
+  static const _recoverInterval = Duration(seconds: 2);
 
   DateTime? _talkSince;
 
@@ -503,6 +524,20 @@ class CallController extends ChangeNotifier
       await call(chat);
     } else if (name == NotificationNames.kVompCommandArrived) {
       await _handleVompCommand(userInfo);
+    } else if (name == NotificationNames.kServerStateChanged) {
+      // the DIMP session flipped: once it is running again, flush the port
+      // info that could not be pushed while it was down (the push itself
+      // was dropped as a command, never queued)
+      Object? previous = userInfo?['previous'];
+      Object? current = userInfo?['current'];
+      // the media recovery depends on this session: tell the operator
+      // whether it noticed the network change at all (no flip here means the
+      // client sat on a black-holed TCP, which no amount of retrying fixes)
+      logWarning('[call] server state: $previous => $current');
+      if (current is SessionState
+          && current.index == SessionStateOrder.running.index) {
+        await _flushPortInfo();
+      }
     }
   }
 
@@ -602,6 +637,9 @@ class CallController extends ChangeNotifier
         }
         MagpieClient.instance.updatePipelines(sender.withoutTerminal(),
             _parseBridges(vomp.magpieBridges), _parseSockets(vomp.magpieSockets));
+        // the peer is alive on the signaling path and has fresh candidates
+        // for me: extend my reconnect window (CallStateMachine.lostDeadline)
+        _machine.lastUpdate = DateTime.now();
         break;
 
       default:
@@ -928,7 +966,110 @@ class CallController extends ChangeNotifier
     ReliableMessage? rMsg = await shared.emitter.sendInstantMessage(iMsg);
     if (rMsg == null) {
       logWarning('not send yet (act=${content.action}): $peer');
+      if (content.action == CallCommand.ACT_UPDATE) {
+        // commands are dropped, not queued, while the session is not
+        // ready: latch the port info, it is rebuilt and sent again once
+        // the session comes back (see the kServerStateChanged observer)
+        _portInfoPending = true;
+      }
+    } else if (content.action == CallCommand.ACT_UPDATE) {
+      _portInfoPending = false;
+      // 'sent' only means the local session took it: a TCP that died with the
+      // old NAT mapping still accepts writes, so log every push - the call
+      // watchdog lines tell whether anything came back after it
+      logWarning('[call] update sent: sn=${rMsg.getInt('sn')}');
+      // my fresh candidates are on their way, the peer can start re-dialing:
+      // extend my reconnect window (CallStateMachine.lostDeadline)
+      _machine.lastUpdate = DateTime.now();
     }
+  }
+
+  /// Push my port info again after the DIMP session came back: the content
+  /// is rebuilt from the CURRENT snapshot - the dropped one may carry the
+  /// bid from before the last re-handshake, which the peer must not learn.
+  Future<void> _flushPortInfo() async {
+    if (!_portInfoPending) {
+      return;
+    }
+    ID? meeting = _meeting;
+    List<ID>? members = _members;
+    if (meeting == null || members == null) {
+      _portInfoPending = false; // no call: nothing to refresh
+      return;
+    }
+    // clear first: a failing re-send latches it again below
+    _portInfoPending = false;
+    // still re-handshaking: the snapshot is empty only because the bid is
+    // zeroed mid-handshake - such an 'update' tells the peer nothing, wait
+    // for the push that follows the fresh bid (the latch stays on)
+    if (_portInfoIncomplete) {
+      _portInfoPending = true;
+      return;
+    }
+    MagpieClient client = MagpieClient.instance;
+    List<BridgeEntry> bridges = client.myBridges;
+    List<SocketEntry> sockets = client.mySockets;
+    await _sendSignaling(sharedMessageExtensions.voiceCallFactory.update(meeting, members,
+      bridges: _packBridges(bridges),
+      sockets: _packSockets(sockets)));
+  }
+
+  /// Whether my port info carries no information yet: bridges are configured
+  /// but none has completed its handshake, so the snapshot is empty only
+  /// because the bids are zeroed while (re)handshaking. Such an 'update' is a
+  /// no-op for the peer (see PipeManager.updatePipelines: it merges, never
+  /// deletes) - skip it and let the push after the fresh bid do the work.
+  /// False when no bridge is configured at all: an empty list is then the
+  /// honest answer and there is nothing to wait for.
+  bool get _portInfoIncomplete {
+    MagpieClient client = MagpieClient.instance;
+    return client.bridgeEndpointCount > 0 && client.myBridges.isEmpty;
+  }
+
+  /// Push my port info to the peer from the CURRENT snapshot ('update'
+  /// signaling, signaling.md section 8): the bids and the observed address
+  /// the peer needs before it can send me anything. Skipped while the
+  /// handshakes are still in flight - the push that follows the fresh bid
+  /// carries the real thing.
+  void _pushPortInfo() {
+    ID? meeting = _meeting;
+    List<ID>? members = _members;
+    if (meeting == null || members == null || _portInfoIncomplete) {
+      return;
+    }
+    MagpieClient client = MagpieClient.instance;
+    List<BridgeEntry> bridges = client.myBridges;
+    List<SocketEntry> sockets = client.mySockets;
+    unawaited(_sendSignaling(sharedMessageExtensions.voiceCallFactory.update(meeting, members,
+      bridges: _packBridges(bridges),
+      sockets: _packSockets(sockets))));
+  }
+
+  /// While 'reconnecting', print one status line every [_recoverInterval] and
+  /// re-push my port info every third tick.
+  ///
+  /// The re-push is the point, not the logging: the peer cannot send me a
+  /// single packet until it knows my (possibly fresh) bid, and it only learns
+  /// it from this Command - which the DIMP session DROPS, never queues, while
+  /// it reconnects. One lost signaling must not cost the whole call; merging
+  /// is idempotent on the peer side, so retransmitting is free.
+  void _startRecoveryWatch() {
+    _recoverTimer?.cancel();
+    _recoverTicks = 0;
+    _recoverTimer = Timer.periodic(_recoverInterval, (_) {
+      _recoverTicks += 1;
+      MagpieClient client = MagpieClient.instance;
+      DateTime? heard = _machine.lastReceived;
+      logWarning('[call] recon ${_recoverTicks * 2}s:'
+          ' bridges=${client.myBridges.length}/${client.bridgeEndpointCount}'
+          ' sockets=${client.mySockets.length}'
+          ' tx=${client.framesSent}(-${client.framesDropped})'
+          ' rx=${client.framesReceived}'
+          ' heard=${heard == null ? '?' : DateTime.now().difference(heard).inSeconds}s');
+      if (_recoverTicks % 3 == 0) {
+        _pushPortInfo();
+      }
+    });
   }
 
   /// Bridge sessions die while the app is backgrounded (no traffic, the
@@ -1113,6 +1254,17 @@ class CallController extends ChangeNotifier
       return;
     }
     int index = next.index;
+    if (index != CallStateOrder.reconnecting.index) {
+      // leave the recovery watchdog behind on every exit from the state
+      _recoverTimer?.cancel();
+      _recoverTimer = null;
+      if (index == CallStateOrder.connected.index && _recoverTicks > 0) {
+        DateTime? heard = _machine.lastReceived;
+        logWarning('[call] recovered after ${_recoverTicks * 2}s of '
+            'reconnecting, heard ${heard == null ? '?' : DateTime.now().difference(heard).inSeconds}s ago');
+      }
+      _recoverTicks = 0;
+    }
     if (index == CallStateOrder.connecting.index) {
       // drive the data plane at 1s while connecting (see _boostInterval)
       _boost ??= Timer.periodic(_boostInterval, (_) => MagpieClient.instance.keepAlive());
@@ -1122,6 +1274,19 @@ class CallController extends ChangeNotifier
       // span now; a later recovery (reconnecting -> connected) keeps
       // the original start, so both sides' records stay symmetric
       _talkSince ??= DateTime.now();
+    } else if (index == CallStateOrder.reconnecting.index) {
+      // the media path went silent: my bridge sessions may still look
+      // ready while their NAT mappings/server records are dead (a network
+      // switch keeps the socket, only the observed address changes).
+      // Re-handshake right away - the fresh bid must be ready before the
+      // 36s 'lost' deadline - instead of waiting for the record to age
+      // out (record_active_timeout = 60s). Edge action, once per entry.
+      DateTime? heard = _machine.lastReceived;
+      logWarning('[call] reconnecting: no media for '
+          '${heard == null ? '?' : now.difference(heard).inSeconds}s,'
+          ' suspecting the bridges');
+      MagpieClient.instance.suspectBridges();
+      _startRecoveryWatch();
     } else if (index == CallStateOrder.ended.index) {
       // tear the audio pipeline down on every ending path
       unawaited(_stopEngine());
@@ -1194,15 +1359,18 @@ class CallController extends ChangeNotifier
     _engine = engine;
     // the state machine polls these two facts (liveness + data plane)
     engine.onDataPlaneReady = () => _machine.dataPlaneReady = true;
-    engine.onTraffic = () => _machine.lastReceived = DateTime.now();
-    engine.onPortInfoUpdated = () {
-      // push my fresh port info to the peer (signaling.md section 8)
-      List<BridgeEntry> bridges = MagpieClient.instance.myBridges;
-      List<SocketEntry> sockets = MagpieClient.instance.mySockets;
-      _sendSignaling(sharedMessageExtensions.voiceCallFactory.update(meeting, _members!,
-        bridges: _packBridges(bridges),
-        sockets: _packSockets(sockets)));
+    engine.onTraffic = () {
+      DateTime now = DateTime.now();
+      DateTime? heard = _machine.lastReceived;
+      if (heard != null && now.difference(heard).inSeconds >= 3) {
+        // media came back: the point where a recovery succeeds or stalls
+        // (a bridge re-handshake alone does not move media by itself)
+        logInfo('[call] media resumed after '
+            '${now.difference(heard).inSeconds}s of silence');
+      }
+      _machine.lastReceived = now;
     };
+    engine.onPortInfoUpdated = _pushPortInfo;
     // sync point: a port-info change while no engine was mounted (e.g.
     // my bridge re-handshake completed while ringing) updated _lastSelf
     // already, so _checkSelf stays silent from here on - without this
@@ -1256,6 +1424,7 @@ class CallController extends ChangeNotifier
     _meetingKey = null;
     _localId = 0;
     _talkSince = null;
+    _portInfoPending = false;
     _proposedMedia = null;
     _confirmedMedia = null;
     _dialBridges = const [];

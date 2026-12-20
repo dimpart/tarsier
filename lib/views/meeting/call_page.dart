@@ -431,7 +431,7 @@ class _CallPageState extends State<CallPage> {
             icon: _controller.muted ? Icons.mic_off : Icons.mic,
             background: _controller.muted ? _kNormalActionColor : _kToggledColor,
             iconColor: _controller.muted ? CupertinoColors.white : CupertinoColors.black,
-            title: 'Mute'.tr,
+            title: 'Microphone'.tr,
             onTap: () => _controller.setMuted(!_controller.muted),
           ),
           _circleAction(

@@ -98,7 +98,7 @@ abstract class ContentViewUtils {
     ID sender = envelope.sender;
     bool mine = sender == currentUser?.identifier;
     String text = DefaultMessageBuilder().getCallRecordText(content, sender, mine: mine);
-    Color color = getTextColor(sender);
+    Color color = Styles.colors.callRecordColor;
     // icon follows the content type: voice call (0x84) / video call (0x86)
     IconData icon = content is VideoCallCommand
         ? AppIcons.videoCallIcon : AppIcons.voiceCallIcon;
@@ -116,7 +116,7 @@ abstract class ContentViewUtils {
     return GestureDetector(
       onLongPress: onLongPress,
       child: Container(
-        color: getBackgroundColor(mine),
+        color: Styles.colors.callRecordBackgroundColor,
         padding: Styles.textMessagePadding,
         child: view,
       ),
