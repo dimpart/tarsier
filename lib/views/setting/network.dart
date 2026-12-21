@@ -113,7 +113,7 @@ class _NetworkState extends State<NetworkSettingPage> with Logging implements ln
       maxLines: 1,
       prefix: const Text(' Host'),
       prefixMode: OverlayVisibilityMode.notEditing,
-      placeholder: '12.34.56.78',
+      placeholder: 'example.com',
       decoration: Styles.textFieldDecoration,
       style: Styles.textFieldStyle,
       keyboardType: TextInputType.text,
@@ -188,7 +188,7 @@ class _NetworkState extends State<NetworkSettingPage> with Logging implements ln
     required TextEditingController hostController,
     required TextEditingController portController,
   }) {
-    String host = hostController.text.trim();
+    String host = HostUtils.normalize(hostController.text);
     String text = portController.text.trim();
     //
     //  check host
@@ -196,11 +196,8 @@ class _NetworkState extends State<NetworkSettingPage> with Logging implements ln
     if (host.isEmpty) {
       Alert.show(context, 'Error', 'Please input station host'.tr);
       return;
-    } else if (DomainNameServer.isIPAddress(host)) {
-      // host is an IP address
-    } else if (DomainNameServer.isDomainName(host.toLowerCase())) {
-      // host is a domain name
-    } else {
+    } else if (!HostUtils.isValid(host)) {
+      // must be an IPv4/IPv6 address or a domain name
       Alert.show(context, 'Error', 'Station host error'.tr);
       return;
     }
@@ -211,8 +208,8 @@ class _NetworkState extends State<NetworkSettingPage> with Logging implements ln
       Alert.show(context, 'Error', 'Please input station port'.tr);
       return;
     }
-    int? port = int.tryParse(text);
-    if (port == null || port < 15 || port > 65535) {
+    int? port = HostUtils.parsePort(int.tryParse(text));
+    if (port == null) {
       Alert.show(context, 'Error', 'Port number error'.tr);
       return;
     }
@@ -431,7 +428,7 @@ class _StationCellState extends State<_StationCell> with Logging implements lnc.
   Widget build(BuildContext context) => CupertinoTableCell(
     leading: _getChosen(widget.info),
     title: Text(_getName(widget.info)),
-    subtitle: Text('${widget.info.host}:${widget.info.port}'),
+    subtitle: Text(HostUtils.format(widget.info.host, widget.info.port)),
     trailing: _getTrailing(widget.info),
     onTap: () => _switchChosen(widget.info),
     onLongPress: () => _removeError(context, widget.info),
@@ -463,7 +460,8 @@ class _StationCellState extends State<_StationCell> with Logging implements lnc.
     if (current == null) {
       return false;
     } else {
-      return current.port == info.port && current.host == info.host;
+      return HostUtils.format(current.host ?? '', current.port) ==
+          HostUtils.format(info.host, info.port);
     }
   }
 
@@ -526,7 +524,7 @@ class _StationCellState extends State<_StationCell> with Logging implements lnc.
       // Alert.show(context, 'Permission Denied', 'Cannot remove this station'.tr);
       return;
     }
-    String remote = '${info.host}:${info.port}';
+    String remote = HostUtils.format(info.host, info.port);
     Alert.confirm(context, 'Confirm Delete', 'Sure to remove this station (@remote)?'.trParams({
       'remote': remote,
     }),

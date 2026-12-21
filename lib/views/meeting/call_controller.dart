@@ -747,7 +747,8 @@ class CallController extends ChangeNotifier
     // with the ringing time, so the bridges are ready when the user
     // answers - not after
     MagpieClient.instance.resume();
-    MagpieClient.instance.connectBridges(vomp.magpieBridges ?? const []);
+    // a bridge host may be a domain name: the resolution is asynchronous
+    unawaited(MagpieClient.instance.connectBridges(vomp.magpieBridges ?? const []));
     await invited(sender.withoutTerminal(),
       meeting: vomp.meeting, sn: vomp.sn, dialTime: sent, media: vomp.media, replyTo: sender);
   }
