@@ -13,6 +13,7 @@ import 'package:dim_flutter/lnc.dart' as lnc;
 
 import 'call_engine.dart';
 import 'call_page.dart';
+import 'call_ringer.dart';
 import 'call_state_machine.dart';
 
 
@@ -160,6 +161,9 @@ class CallController extends ChangeNotifier
   Map? _confirmedMedia;
 
   CallEngine? _engine;
+
+  /// ringtone + vibration while the call window waits for the local answer
+  final CallRinger _ringer = CallRinger();
 
   /// Recent downlink loss rate in [0..1] from the running engine, if any
   double get lossRate => _engine?.lossRate ?? 0;
@@ -1280,6 +1284,14 @@ class CallController extends ChangeNotifier
       return;
     }
     int index = next.index;
+    if (index == CallStateOrder.waiting.index) {
+      // incoming call: ring as soon as the window shows
+      unawaited(_ringer.start());
+    } else {
+      // any other state means the ringing is over (accepted / rejected /
+      // canceled / timed out / answered on another device)
+      unawaited(_ringer.stop());
+    }
     if (index != CallStateOrder.reconnecting.index) {
       // leave the recovery watchdog behind on every exit from the state
       _recoverTimer?.cancel();
@@ -1369,6 +1381,10 @@ class CallController extends ChangeNotifier
 
   /// Bring up the audio pipeline when both sides entered CONNECTING.
   Future<void> _startEngine() async {
+    // silence the ringer before the voice audio session is configured:
+    // audioplayers deactivates the AVAudioSession when its player stops,
+    // which would tear down the session the engine is about to use
+    await _ringer.stop();
     Uint8List? key = _meetingKey;
     ID? peer = _peer;
     ID? meeting = _meeting;
@@ -1442,6 +1458,7 @@ class CallController extends ChangeNotifier
 
   /// Close the window and reset (the machine is back to 'idle').
   Future<void> _dismiss() async {
+    unawaited(_ringer.stop());
     Get.back();
     _peer = null;
     _replyTo = null;

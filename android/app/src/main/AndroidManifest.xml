@@ -1,6 +1,8 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="chat.dim.tarsier">
     <uses-permission android:name="com.google.android.c2dm.permission.RECEIVE" />
+    <!-- Incoming call ringtone: vibration pattern while the call window is ringing -->
+    <uses-permission android:name="android.permission.VIBRATE" />
     <application
         android:label="Tarsier"
         android:name="${applicationName}"

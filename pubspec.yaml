@@ -50,6 +50,11 @@ dependencies:
   # Switch Speaker
   audio_session: ^0.2.4
 
+  # Incoming call ringtone (looping playback on all platforms)
+  audioplayers: ^6.8.1
+  # Incoming call vibration pattern (Android / iOS)
+  vibration: ^3.2.1
+
 dev_dependencies:
   flutter_test:
     sdk: flutter
@@ -76,6 +81,7 @@ flutter:
   assets:
     - assets/config.json
     - assets/settings.json
+    - assets/sounds/ringtone.wav
   #   - images/a_dot_burr.jpeg
   #   - images/a_dot_ham.jpeg
 
