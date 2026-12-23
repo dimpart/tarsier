@@ -99,6 +99,9 @@ class CallEngine with Logging implements MagpieClientDelegate {
   /// for a squared arrival rate.
   void setDuplicate(bool on) {
     _duplicate = on;
+    if (!on) {
+      _heldCopy = null; // drop the pending duplicate
+    }
   }
 
   // [opus] log rate limiting: the first frame logs immediately, then one
@@ -140,6 +143,9 @@ class CallEngine with Logging implements MagpieClientDelegate {
   /// my own port info changed mid-call: the upper layer pushes it to the
   /// peer via the 'update' act (signaling.md section 8)
   void Function()? onPortInfoUpdated;
+
+  /// the peer's loss report updated my uplink loss rate
+  void Function(double loss)? onUplinkLoss;
 
   /// Forces the codec's PCM16 fuse: used when the negotiation ended
   /// without Opus (either side lacks it), so no encoder is built even on
@@ -426,6 +432,7 @@ class CallEngine with Logging implements MagpieClientDelegate {
       final rate = info['rate'];
       if (rate is num && rate >= 0 && rate <= 100) {
         _uplinkLoss = rate / 100;
+        onUplinkLoss?.call(_uplinkLoss!);
       }
     }
   }

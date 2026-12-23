@@ -182,17 +182,42 @@ class CallController extends ChangeNotifier
   }
 
   /// my own DUO switch: survives engine restarts, applied to the next
-  /// engine as soon as it starts
+  /// engine as soon as it starts. Auto mode drives it from the uplink
+  /// loss: DUO at 15%, SOLO at 1% (DUO squares the independent loss,
+  /// and 1% <= 15%^2, so the two thresholds cannot oscillate); a manual
+  /// tap pins the mode for the rest of the call.
   bool _duplicate = false;
   bool get duplicate => _duplicate;
+  bool _duoAuto = true;
+  static const double _duoEnterLoss = 0.15;
+  static const double _duoExitLoss = 0.01;
 
   /// UI switch: send every media packet twice (the peer's waiting room
   /// dedupes the copies - double uplink bandwidth for a squared arrival
   /// rate)
   void setDuplicate(bool on) {
+    _duoAuto = false;
+    _applyDuplicate(on);
+  }
+
+  void _applyDuplicate(bool on) {
     _duplicate = on;
     _engine?.setDuplicate(on);
     notifyListeners();
+  }
+
+  /// Auto DUO/SOLO switch on the peer-reported uplink loss.
+  void _onUplinkLoss(double loss) {
+    if (!_duoAuto) {
+      return;
+    }
+    if (!_duplicate && loss >= _duoEnterLoss) {
+      logInfo('[call] auto DUO: uplink loss ${(loss * 100).round()}%');
+      _applyDuplicate(true);
+    } else if (_duplicate && loss <= _duoExitLoss) {
+      logInfo('[call] auto SOLO: uplink loss ${(loss * 100).round()}%');
+      _applyDuplicate(false);
+    }
   }
 
   /// loudspeaker vs earpiece (device routing)
@@ -1372,6 +1397,7 @@ class CallController extends ChangeNotifier
       _machine.lastReceived = now;
     };
     engine.onPortInfoUpdated = _pushPortInfo;
+    engine.onUplinkLoss = _onUplinkLoss;
     // sync point: a port-info change while no engine was mounted (e.g.
     // my bridge re-handshake completed while ringing) updated _lastSelf
     // already, so _checkSelf stays silent from here on - without this
@@ -1433,6 +1459,7 @@ class CallController extends ChangeNotifier
     _muted = false;
     _speakerOn = false;
     _duplicate = false;
+    _duoAuto = true;
   }
 
 }
