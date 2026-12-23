@@ -957,12 +957,12 @@ class CallController extends ChangeNotifier
   /// by default the meeting 'sn' (the dial's) is stamped onto all
   /// signaling but the 'update' (a transport refresh, it keeps its own).
   ///
-  /// The routing params ('app'/'mod'/'act') are copied onto the envelope
-  /// in plaintext (the packer exposes the 'type' the same way) - the
-  /// station cannot decrypt the content, it needs these to recognize a
-  /// VoMP signaling: an offline notice like '{A} is calling ...' is
-  /// pushed for the 'dial' act only, the other acts must not be pushed
-  /// as regular messages.
+  /// The routing params ('app'/'mod'/'act') and 'meeting' are copied onto
+  /// the envelope in plaintext (the packer exposes the 'type' the same
+  /// way) - the station cannot decrypt the content, it needs these to
+  /// recognize a VoMP signaling and associate the offline push with the
+  /// call: an offline notice like '{A} is calling ...' is pushed for the
+  /// 'dial' act only, the other acts must not be pushed as regular messages.
   Future<void> _sendSignaling(VoiceCallCommand? content, {ID? receiver, int? sn}) async {
     ID? peer = receiver ?? _peer;
     if (content == null || peer == null) {
@@ -988,10 +988,14 @@ class CallController extends ChangeNotifier
     // pack message
     Envelope envelope = Envelope.create(sender: me.identifier, receiver: peer);
     InstantMessage iMsg = InstantMessage.create(envelope, content);
-    // expose the routing params to the station
+    // expose the routing params and meeting to the station
     iMsg['app'] = content.application;
     iMsg['mod'] = content.module;
     iMsg['act'] = content.action;
+    ID? meeting = content.meeting;
+    if (meeting != null) {
+      iMsg['meeting'] = meeting.toString();
+    }
     // send message
     ReliableMessage? rMsg = await shared.emitter.sendInstantMessage(iMsg);
     if (rMsg == null) {

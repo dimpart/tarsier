@@ -42,5 +42,9 @@
                 <action android:name="com.google.android.c2dm.intent.RECEIVE" />
             </intent-filter>
         </service>
+        <!-- Offline incoming-call notification actions (Reject / 45s timeout) -->
+        <receiver
+            android:name="chat.dim.c2dm.VompCallNotificationReceiver"
+            android:exported="false" />
     </application>
 </manifest>

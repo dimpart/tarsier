@@ -28,6 +28,18 @@ public enum PushCenter {
 
     boolean done = false;
 
+    private static volatile boolean foreground = false;
+
+    /// Track whether MainActivity is in the foreground so PushService can
+    /// skip the duplicate offline incoming-call notification.
+    public static void setForeground(boolean value) {
+        foreground = value;
+    }
+
+    static boolean isForeground() {
+        return foreground;
+    }
+
     private static final String TOKEN_KEY = "push_token";
 
     /// Save the FCM token locally for reuse on the next launch.

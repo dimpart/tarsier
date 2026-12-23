@@ -5,6 +5,9 @@ import android.content.Intent;
 import androidx.annotation.NonNull;
 
 import com.google.firebase.messaging.FirebaseMessagingService;
+import com.google.firebase.messaging.RemoteMessage;
+
+import java.util.Map;
 
 public class PushService extends FirebaseMessagingService {
 
@@ -15,6 +18,16 @@ public class PushService extends FirebaseMessagingService {
         PushCenter center = PushCenter.getInstance();
         center.saveToken(token, this);
         center.reportToken(token, this);
+    }
+
+    @Override
+    public void onMessageReceived(@NonNull RemoteMessage message) {
+        super.onMessageReceived(message);
+        // data-only messages: offline incoming call notifications
+        Map<String, String> data = message.getData();
+        if (!data.isEmpty()) {
+            VompCallNotification.handleData(this, data);
+        }
     }
 
     @Override

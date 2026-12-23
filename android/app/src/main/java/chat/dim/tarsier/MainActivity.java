@@ -120,6 +120,7 @@ public class MainActivity extends FlutterActivity {
     @Override
     protected void onResume() {
         super.onResume();
+        PushCenter.setForeground(true);
         // clear badge & notifications
         PushCenter.cleanup(MainActivity.this);
     }
@@ -127,6 +128,7 @@ public class MainActivity extends FlutterActivity {
     @Override
     protected void onPause() {
         super.onPause();
+        PushCenter.setForeground(false);
         // clear badge & notifications
         PushCenter.cleanup(MainActivity.this);
     }
